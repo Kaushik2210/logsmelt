@@ -1,0 +1,21 @@
+Dec  5 10:00:00 web1 sshd[301]: pam_unix(sshd:session): session opened for user alice(uid=1000) by (uid=0)
+Dec 25 10:00:01 web1 sshd[301]: pam_unix(sshd:session): session closed for user alice
+Dec  5 10:00:02 web1 CRON[302]: pam_unix(cron:session): session opened for user root by (uid=0)
+Dec 25 10:00:03 web1 sshd[303]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=203.0.113.9  user=root
+Dec  5 10:00:04 web1 sshd[303]: PAM 2 more authentication failures; logname= uid=0 euid=0 tty=ssh ruser= rhost=203.0.113.9  user=root
+Dec 25 10:00:05 web1 sshd[304]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=203.0.113.9 
+Dec  5 10:00:06 web1 sshd[304]: pam_unix(sshd:auth): check pass; user unknown
+Dec 25 10:00:07 web1 sudo:    alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/apt update
+Dec  5 10:00:08 web1 sudo:    alice : 3 incorrect password attempts ; TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/bin/sh
+Dec 25 10:00:09 web1 sudo:    mallory : user NOT in sudoers ; TTY=pts/1 ; PWD=/ ; USER=root ; COMMAND=/bin/cat /etc/shadow
+Dec  5 10:00:10 web1 sudo: pam_unix(sudo:session): session opened for user root(uid=0) by alice(uid=1000)
+Dec 25 10:00:11 web1 su[305]: (to root) alice on pts/0
+Dec  5 10:00:12 web1 su[306]: FAILED SU (to root) mallory on pts/1
+Dec 25 10:00:13 web1 su[305]: pam_unix(su-l:session): session opened for user root(uid=0) by alice(uid=1000)
+Dec  5 10:00:14 web1 systemd-logind[307]: New session 3 of user alice.
+Dec 25 10:00:15 web1 useradd[308]: new user: name=carol, UID=1001, GID=1001, home=/home/carol, shell=/bin/bash, from=/dev/pts/0
+<86>Dec 25 10:01:00 web1 sshd[309]: Invalid user pri from 203.0.113.9 port 1
+Dec 25 10:01:01 web1 last message repeated 2 times
+not a syslog line
+Dec 32 10:00:00 web1 sshd[1]: bad date
+Dec 25 10:01:02 web1 sshd[310]: Invalid user ÿþ[31m from 203.0.113.9 port 1
