@@ -1,6 +1,6 @@
 //! Turning files into numbered lines, within fixed limits.
 use flate2::{Compression, write::GzEncoder};
-use logsmelt_core::{Limits, RawBatch, Reader, Reason};
+use logsmelt_core::{Format, Limits, RawBatch, Reader, Reason};
 use std::io::{Cursor, Write};
 
 fn gzip(data: &[u8]) -> Vec<u8> {
@@ -103,4 +103,28 @@ fn batches_stay_small_whatever_the_file() {
     assert!(
         batches.iter().all(|b| b.lines.iter().map(|l| b.bytes(l).len()).sum::<usize>() <= 4 * 1024 * 1024 + 65_536)
     );
+}
+
+fn detected(text: &str) -> Option<Format> {
+    read_all(text.as_bytes().to_vec(), Limits::default())[0].detect()
+}
+
+const LOGIND: &str = "Dec 25 10:00:00 web1 systemd-logind[1]: New session 4 of user al.\n";
+const SSHD: &str = "Dec 25 10:00:00 web1 sshd[7]: Connection closed by 203.0.113.9 port 4711\n";
+const KERNEL: &str = "Dec 25 10:00:00 web1 kernel: usb 1-1: new device\n";
+const NEW: &str = "<34>1 2026-12-25T10:00:00Z web1 app - - - x\n";
+
+#[test]
+fn a_file_gets_the_format_most_of_its_lines_show() {
+    // auth.log often starts with a line that any syslog file could hold.
+    assert_eq!(detected(&format!("{LOGIND}{SSHD}{SSHD}")), Some(Format::AuthLog));
+    assert_eq!(detected(&format!("{SSHD}{KERNEL}{KERNEL}")), Some(Format::Syslog3164));
+    assert_eq!(detected(&format!("{KERNEL}{NEW}{NEW}")), Some(Format::Syslog5424));
+    assert_eq!(detected(&format!("{SSHD}{KERNEL}")), Some(Format::AuthLog));
+}
+
+#[test]
+fn a_file_without_a_clear_majority_has_no_single_format() {
+    assert_eq!(detected(&format!("{NEW}{KERNEL}")), None);
+    assert_eq!(detected(&format!("{NEW}hello\nworld\n")), None);
 }

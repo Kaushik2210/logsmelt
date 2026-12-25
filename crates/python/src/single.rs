@@ -70,8 +70,9 @@ pub fn parse(
     tz: Option<&str>,
     limits: Option<&PyLimits>,
 ) -> PyResult<PyEvent> {
-    let options = options(format, year, tz, epoch_ms(SystemTime::now()))?;
-    let max = limits.map_or_else(|| logsmelt_core::Limits::default().max_line_bytes, |l| l.0.max_line_bytes);
+    let limits = limits.map(|limits| limits.0.clone()).unwrap_or_default();
+    let options = options(format, year, tz, limits.max_fields, epoch_ms(SystemTime::now()))?;
+    let max = limits.max_line_bytes;
     let mut raw = bytes(line)?;
     let reason = if Line::new(&raw).raw().len() > max {
         raw.truncate(max);

@@ -1,4 +1,4 @@
-use crate::Sink;
+use crate::sink::{Key, Sink};
 use std::convert::Infallible;
 
 /// Writes one compact JSON object. Output never contains a raw control character,
@@ -18,21 +18,27 @@ impl<'o> JsonSink<'o> {
         self.out.push(b'}');
     }
 
-    fn key(&mut self, key: &'static str) {
+    fn key<'k>(&mut self, key: impl Into<Key<'k>>) {
         if !self.first {
             self.out.push(b',');
         }
         self.first = false;
-        self.out.push(b'"');
-        self.out.extend_from_slice(key.as_bytes());
-        self.out.extend_from_slice(b"\":");
+        match key.into() {
+            Key::Fixed(name) => {
+                self.out.push(b'"');
+                self.out.extend_from_slice(name.as_bytes());
+                self.out.push(b'"');
+            }
+            Key::FromLog(name) => write_string(self.out, name),
+        }
+        self.out.push(b':');
     }
 }
 
 impl Sink for JsonSink<'_> {
     type Error = Infallible;
 
-    fn begin(&mut self, key: &'static str) -> Result<(), Infallible> {
+    fn begin<'k>(&mut self, key: impl Into<Key<'k>>) -> Result<(), Infallible> {
         self.key(key);
         self.out.push(b'{');
         self.first = true;
@@ -45,25 +51,29 @@ impl Sink for JsonSink<'_> {
         Ok(())
     }
 
-    fn text(&mut self, key: &'static str, value: &str) -> Result<(), Infallible> {
+    fn text<'k>(&mut self, key: impl Into<Key<'k>>, value: &str) -> Result<(), Infallible> {
         self.key(key);
         write_string(self.out, value);
         Ok(())
     }
 
-    fn int(&mut self, key: &'static str, value: i64) -> Result<(), Infallible> {
+    fn int<'k>(&mut self, key: impl Into<Key<'k>>, value: i64) -> Result<(), Infallible> {
         self.key(key);
         write_int(self.out, value);
         Ok(())
     }
 
-    fn flag(&mut self, key: &'static str, value: bool) -> Result<(), Infallible> {
+    fn flag<'k>(&mut self, key: impl Into<Key<'k>>, value: bool) -> Result<(), Infallible> {
         self.key(key);
         self.out.extend_from_slice(if value { b"true" } else { b"false" });
         Ok(())
     }
 
-    fn list(&mut self, key: &'static str, values: &mut dyn Iterator<Item = &'static str>) -> Result<(), Infallible> {
+    fn list<'k, 'v>(
+        &mut self,
+        key: impl Into<Key<'k>>,
+        values: &mut dyn Iterator<Item = &'v str>,
+    ) -> Result<(), Infallible> {
         self.key(key);
         self.out.push(b'[');
         for (index, value) in values.enumerate() {

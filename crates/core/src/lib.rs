@@ -22,6 +22,7 @@ mod header;
 mod json;
 mod line;
 mod reader;
+mod rfc5424;
 mod scan;
 mod sink;
 mod time;
@@ -31,20 +32,25 @@ pub use event::{Class, Endpoint, Event, OCSF_VERSION, Status, User, Warnings};
 pub use json::JsonSink;
 pub use line::Line;
 pub use reader::{Limits, RawBatch, RawLine, Reader, Stop};
-pub use sink::Sink;
+pub use rfc5424::StructuredData;
+pub use sink::{Key, Sink};
 pub use time::{EventTime, Inferred, Zone};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     AuthLog,
+    Syslog3164,
+    Syslog5424,
 }
 
 impl Format {
-    pub const ALL: [Format; 1] = [Format::AuthLog];
+    pub const ALL: [Format; 3] = [Format::AuthLog, Format::Syslog3164, Format::Syslog5424];
 
     pub fn name(self) -> &'static str {
         match self {
             Format::AuthLog => "authlog",
+            Format::Syslog3164 => "syslog3164",
+            Format::Syslog5424 => "syslog5424",
         }
     }
 
@@ -57,6 +63,9 @@ impl Format {
 #[derive(Debug, Clone)]
 pub struct Options {
     pub format: Option<Format>,
+    /// The format was detected from other lines, so a line that does not fit it is
+    /// checked for the other formats before it counts as an error.
+    pub mixed: bool,
     /// Year for timestamps that do not carry one.
     pub year: Option<i16>,
     /// Zone for timestamps that do not carry one.
@@ -64,11 +73,20 @@ pub struct Options {
     /// Newest moment the log can describe, in epoch milliseconds. Used to infer
     /// a missing year: the file's modification time, or now.
     pub reference_ms: i64,
+    /// Most key-value fields one line may hold.
+    pub max_fields: usize,
 }
 
 impl Options {
     pub fn new(reference_ms: i64) -> Self {
-        Self { format: None, year: None, zone: Zone::AssumedUtc, reference_ms }
+        Self {
+            format: None,
+            mixed: false,
+            year: None,
+            zone: Zone::AssumedUtc,
+            reference_ms,
+            max_fields: Limits::default().max_fields,
+        }
     }
 }
 
@@ -81,14 +99,26 @@ pub enum Outcome<'a> {
 
 /// Returns the format only when the line's structure identifies it.
 pub fn detect(line: &Line<'_>) -> Option<Format> {
-    let header = header::parse(line.text())?;
-    authlog::recognises(&header).then_some(Format::AuthLog)
+    let text = line.text();
+    if let Some(header) = header::parse(text) {
+        return if authlog::recognises(&header) {
+            Some(Format::AuthLog)
+        } else {
+            header.is_clearly_rfc3164().then_some(Format::Syslog3164)
+        };
+    }
+    is_rfc5424(text).then_some(Format::Syslog5424)
+}
+
+fn is_rfc5424(text: &str) -> bool {
+    rfc5424::parse(text, usize::MAX).is_ok_and(|message| !message.malformed_data)
 }
 
 /// True if the line has the outer structure of `format`, whatever its message.
 pub fn has_structure(line: &Line<'_>, format: Format) -> bool {
     match format {
-        Format::AuthLog => header::parse(line.text()).is_some(),
+        Format::AuthLog | Format::Syslog3164 => header::parse(line.text()).is_some(),
+        Format::Syslog5424 => is_rfc5424(line.text()),
     }
 }
 
@@ -101,17 +131,55 @@ pub fn parse_line<'a>(line: &'a Line<'a>, options: &Options) -> Outcome<'a> {
     if text.contains('\n') {
         return Outcome::Error(ParseError::new(Reason::EmbeddedNewline));
     }
-    let Some(header) = header::parse(text) else {
-        return Outcome::Error(ParseError::new(match options.format {
-            None => Reason::UnknownFormat,
-            Some(Format::AuthLog) => header::failure(text),
-        }));
+    let detected = |failure| match detect(line) {
+        Some(format) => parse_as(format, line, options),
+        None => Err(failure),
     };
-    if options.format.is_none() && !authlog::recognises(&header) {
-        return Outcome::Error(ParseError::new(Reason::UnknownFormat));
+    let result = match options.format {
+        None => detected(Reason::UnknownFormat),
+        Some(format) => match parse_as(format, line, options) {
+            Err(reason) if options.mixed => detected(reason),
+            result => result,
+        },
+    };
+    match result {
+        Ok(event) => Outcome::Event(event),
+        Err(reason) => Outcome::Error(ParseError::new(reason)),
     }
-    let Some(time) = header.stamp.resolve(options) else {
-        return Outcome::Error(ParseError::new(Reason::BadTimestamp));
-    };
-    Outcome::Event(authlog::parse(line, &header, time))
+}
+
+fn parse_as<'a>(format: Format, line: &'a Line<'a>, options: &Options) -> Result<Event<'a>, Reason> {
+    let text = line.text();
+    match format {
+        Format::AuthLog | Format::Syslog3164 => {
+            let failure = match header::parse(text) {
+                None => header::failure(text),
+                Some(header) => match header.time(options) {
+                    None => Reason::BadTimestamp,
+                    Some(time) => return Ok(authlog::parse(line, &header, time)),
+                },
+            };
+            if format == Format::Syslog3164
+                && let Some(header) = header::content_only(text)
+                && !is_rfc5424(text)
+            {
+                return Ok(authlog::parse(line, &header, EventTime::missing(options)));
+            }
+            Err(failure)
+        }
+        Format::Syslog5424 => {
+            let message = rfc5424::parse(text, options.max_fields)?;
+            let time = message.header.time(options).ok_or(Reason::BadTimestamp)?;
+            let mut event = authlog::parse(line, &message.header, time);
+            // Section 7.1.1: 0 means the sender does not know its own zone.
+            event.time.inferred.timezone |= message.data.get("timeQuality", "tzKnown") == Some("0");
+            event.extra.extend(message.procid.map(|value| ("procid", value)));
+            event.extra.extend(message.msgid.map(|value| ("msgid", value)));
+            event.structured_data = message.data;
+            event.log_version = Some("1");
+            event.warnings.nonstandard_header = message.nonstandard;
+            event.warnings.malformed_structured_data = message.malformed_data;
+            Ok(event)
+        }
+    }
 }

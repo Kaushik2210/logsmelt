@@ -16,11 +16,13 @@ pub struct Limits {
     pub max_line_bytes: usize,
     /// Most data one gzip file may expand to.
     pub max_decompressed_bytes: u64,
+    /// Lines with more key-value fields are reported as errors.
+    pub max_fields: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { max_line_bytes: 64 * 1024, max_decompressed_bytes: 8 * 1024 * 1024 * 1024 }
+        Self { max_line_bytes: 64 * 1024, max_decompressed_bytes: 8 * 1024 * 1024 * 1024, max_fields: 1024 }
     }
 }
 
@@ -53,11 +55,15 @@ impl RawBatch {
         self.data.get(line.range.clone()).unwrap_or_default()
     }
 
-    /// Format of the file these lines came from, if they make it clear: one line
-    /// must be recognised and most must have that format's structure.
+    /// Format of the file these lines came from, if they make it clear: the one
+    /// recognised most often, if most lines have its structure.
     pub fn detect(&self) -> Option<Format> {
         let sample = || self.lines.iter().take(1000).map(|line| Line::new(self.bytes(line)));
-        let format = sample().find_map(|line| detect(&line))?;
+        let found: Vec<Format> = sample().filter_map(|line| detect(&line)).collect();
+        let count = |format: &Format| found.iter().filter(|other| *other == format).count();
+        // `max_by_key` takes the last of equals, and a tie goes to the more specific
+        // format, which `ALL` lists first.
+        let format = Format::ALL.into_iter().rev().filter(|format| found.contains(format)).max_by_key(count)?;
         let matching = sample().filter(|line| has_structure(line, format)).count();
         (matching.saturating_mul(2) > sample().count()).then_some(format)
     }

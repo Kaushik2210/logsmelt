@@ -30,6 +30,9 @@ def build_parser() -> argparse.ArgumentParser:
     command.add_argument("--threads", type=int, help="number of threads (default: all)")
     command.add_argument("--max-line-bytes", type=int, default=defaults.max_line_bytes)
     command.add_argument("--max-decompressed-bytes", type=int, default=defaults.max_decompressed_bytes)
+    command.add_argument(
+        "--max-fields", type=int, default=defaults.max_fields, help="most key-value fields in one line"
+    )
     return parser
 
 
@@ -60,7 +63,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.out and args.out == args.errors:
         parser.error("--out and --errors must be different files")
     try:
-        limits = Limits(max_line_bytes=args.max_line_bytes, max_decompressed_bytes=args.max_decompressed_bytes)
+        limits = Limits(
+            max_line_bytes=args.max_line_bytes,
+            max_decompressed_bytes=args.max_decompressed_bytes,
+            max_fields=args.max_fields,
+        )
         batches = parse_file(args.file, args.format, year=args.year, tz=args.tz, limits=limits, threads=args.threads)
     except (ValueError, OverflowError) as error:
         parser.error(str(error))

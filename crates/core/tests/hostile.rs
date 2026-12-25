@@ -1,7 +1,7 @@
 //! Input written to break the parser rather than to be read by it.
 mod common;
 use common::*;
-use logsmelt_core::{Line, Outcome, Reason, parse_line};
+use logsmelt_core::{Format, Line, Options, Outcome, Reason, parse_line};
 use std::time::Instant;
 
 const HEAD: &str = "Dec 25 10:00:00 web1 sshd[1]: ";
@@ -86,4 +86,56 @@ fn time_grows_linearly_with_line_length() {
         // 8 times the input: linear is 8, quadratic is 64.
         assert!(large < small * 30.0 + 0.0005, "{start:?}: {small} s then {large} s");
     }
+}
+
+#[test]
+fn structured_data_takes_linear_time() {
+    let shapes = [
+        ("", "[a@1]"),
+        ("", "[a@1 x=\"1\"]"),
+        ("[a@1", " x=\"1\""),
+        ("[a@1 x=\"", "\\\\"),
+        ("[a@1 x=\"", "]"),
+        ("[", "x"),
+        ("[a@1 x=\"1\"] ", "[a@1 "),
+    ];
+    for (start, unit) in shapes {
+        let measure = |repeats: usize| {
+            let line = format!("<34>1 - - - - - {start}{}", unit.repeat(repeats));
+            let decoded = Line::new(line.as_bytes());
+            (0..5)
+                .map(|_| {
+                    let begin = Instant::now();
+                    std::hint::black_box(parse_line(&decoded, &Options { max_fields: usize::MAX, ..options() }));
+                    begin.elapsed().as_secs_f64()
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        let (small, large) = (measure(4_000), measure(32_000));
+        assert!(large < small * 30.0 + 0.0005, "{start:?} {unit:?}: {small} s then {large} s");
+    }
+}
+
+#[test]
+fn every_prefix_of_an_rfc5424_line_is_handled() {
+    let line = "<38>1 2026-12-25T10:00:00.5+01:00 h\u{e9} app 7 ID [a@1 x=\"\\\"\u{e9}\" x=\"2\"][b] \u{feff}m\u{e9}"
+        .as_bytes();
+    for end in 0..=line.len() {
+        for format in [None, Some(Format::Syslog3164), Some(Format::Syslog5424)] {
+            let _ = parse_line(&Line::new(&line[..end]), &Options { format, ..options() });
+        }
+    }
+}
+
+#[test]
+fn names_from_the_log_are_escaped_in_json() {
+    let line = "<34>1 - - - - - [a\u{1b}\\\u{2028} \u{7}\\=\"v\"] m";
+    let decoded = Line::new(line.as_bytes());
+    let Outcome::Event(event) = parse_line(&decoded, &options()) else { panic!() };
+    let mut out = Vec::new();
+    event.write_json(&mut out);
+    let json = String::from_utf8(out).unwrap();
+    assert!(!json.chars().any(|c| c.is_control() || c == '\u{2028}'), "{json}");
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["unmapped"]["structured_data"]["a\u{1b}\\\u{2028}"]["\u{7}\\"], "v");
 }

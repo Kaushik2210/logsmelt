@@ -135,7 +135,7 @@ fn lines_without_a_tag_or_host_still_parse() {
 #[test]
 fn auto_detection_says_unknown_instead_of_guessing() {
     for line in [
-        "Dec 25 10:00:00 web1 kernel: usb 1-1: new device",
+        "2026-12-25T10:00:00Z web1 kernel: usb 1-1: new device",
         "203.0.113.9 - - [25/Dec/2026:10:00:00 +0000] \"GET / HTTP/1.1\" 200 5",
         "CEF:0|a|b|1|2|sshd|3|",
         "sshd[1]: Failed password for root from 203.0.113.9 port 4711 ssh2",

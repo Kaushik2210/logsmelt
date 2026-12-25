@@ -10,12 +10,13 @@ pub struct PyLimits(pub Limits);
 #[pymethods]
 impl PyLimits {
     #[new]
-    #[pyo3(signature = (*, max_line_bytes=None, max_decompressed_bytes=None))]
-    fn new(max_line_bytes: Option<usize>, max_decompressed_bytes: Option<u64>) -> Self {
+    #[pyo3(signature = (*, max_line_bytes=None, max_decompressed_bytes=None, max_fields=None))]
+    fn new(max_line_bytes: Option<usize>, max_decompressed_bytes: Option<u64>, max_fields: Option<usize>) -> Self {
         let default = Limits::default();
         Self(Limits {
             max_line_bytes: max_line_bytes.unwrap_or(default.max_line_bytes),
             max_decompressed_bytes: max_decompressed_bytes.unwrap_or(default.max_decompressed_bytes),
+            max_fields: max_fields.unwrap_or(default.max_fields),
         })
     }
 
@@ -29,15 +30,26 @@ impl PyLimits {
         self.0.max_decompressed_bytes
     }
 
+    #[getter]
+    fn max_fields(&self) -> usize {
+        self.0.max_fields
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "Limits(max_line_bytes={}, max_decompressed_bytes={})",
-            self.0.max_line_bytes, self.0.max_decompressed_bytes
+            "Limits(max_line_bytes={}, max_decompressed_bytes={}, max_fields={})",
+            self.0.max_line_bytes, self.0.max_decompressed_bytes, self.0.max_fields
         )
     }
 }
 
-pub fn options(format: &str, year: Option<i16>, tz: Option<&str>, reference_ms: i64) -> PyResult<Options> {
+pub fn options(
+    format: &str,
+    year: Option<i16>,
+    tz: Option<&str>,
+    max_fields: usize,
+    reference_ms: i64,
+) -> PyResult<Options> {
     let format = match format {
         "auto" => None,
         name => Some(Format::from_name(name).ok_or_else(|| {
@@ -54,7 +66,7 @@ pub fn options(format: &str, year: Option<i16>, tz: Option<&str>, reference_ms: 
             PyValueError::new_err(format!("unknown time zone {name:?}; use a name like Europe/Berlin or +05:30"))
         })?,
     };
-    Ok(Options { format, year, zone, reference_ms })
+    Ok(Options { format, mixed: false, year, zone, reference_ms, max_fields })
 }
 
 /// Milliseconds since 1970, for years no log will see out of range.

@@ -213,9 +213,10 @@ impl BatchIterator {
             let Some(raw) = reader.next_batch()? else {
                 return Ok(None);
             };
-            // Once the file has shown what it is, the rest is read the same way.
+            // Once the file has shown what it is, the rest is read the same way first.
             if options.format.is_none() {
                 options.format = raw.detect();
+                options.mixed = true;
             }
             let threads = self.threads.clone();
             Ok(Some(Batch { raw, options: options.clone(), threads, failures: OnceLock::new() }))
@@ -235,9 +236,9 @@ pub fn parse_file(
     limits: Option<&PyLimits>,
     threads: Option<usize>,
 ) -> PyResult<BatchIterator> {
-    let mut options = options(format, year, tz, 0)?;
-    let threads = Threads::new(threads)?;
     let limits = limits.map(|limits| limits.0.clone()).unwrap_or_default();
+    let mut options = options(format, year, tz, limits.max_fields, 0)?;
+    let threads = Threads::new(threads)?;
     let named = |error: io::Error| io::Error::new(error.kind(), format!("{error}: {}", path.display()));
     let (reader, modified) = py.detach(|| {
         let file = File::open(&path).map_err(named)?;

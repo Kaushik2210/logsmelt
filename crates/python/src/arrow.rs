@@ -111,8 +111,9 @@ columns! {
     product_name: StringBuilder = Some(event.product);
     log_provider: StringBuilder = event.program;
     log_facility: StringBuilder = event.facility_name();
-    original_time: StringBuilder = Some(event.time.original);
-    device_hostname: StringBuilder = event.host;
+    original_time: StringBuilder = event.time.original;
+    device_hostname: StringBuilder = event.device().hostname;
+    device_ip: StringBuilder = event.device().ip;
     user_name: StringBuilder = event.user.name;
     user_uid: StringBuilder = event.user.uid;
     actor_user_name: StringBuilder = event.actor.name;

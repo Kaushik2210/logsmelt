@@ -88,6 +88,62 @@ def test_limits_have_the_documented_defaults():
     limits = ls.Limits()
     assert limits.max_line_bytes == 64 * 1024
     assert limits.max_decompressed_bytes == 8 * 1024**3
+    assert limits.max_fields == 1024
+    assert repr(limits) == "Limits(max_line_bytes=65536, max_decompressed_bytes=8589934592, max_fields=1024)"
+
+
+def test_field_limit_applies_to_lines_and_files(log):
+    line = '<34>1 - web1 app - - [a@1 x="1" y="2" z="3"] hello'
+    assert ls.parse(line, limits=ls.Limits(max_fields=3)).ok
+    limits = ls.Limits(max_fields=2)
+    event = ls.parse(line, limits=limits)
+    assert (event.error.reason, event.error.raw) == ("too_many_fields", line.encode())
+    (batch,) = ls.parse_file(log(f"{line}\n<34>1 - web1 app - - - fine\n"), limits=limits)
+    assert [(error.line_number, error.reason) for error in batch.errors] == [(1, "too_many_fields")]
+    assert len(batch.to_dicts()) == 1
+
+
+def test_a_line_without_a_time_gets_the_reference_time(log):
+    line = "<34>1 - web1 app - - - hello"
+    before = datetime.now(UTC).timestamp() * 1000
+    data = ls.parse(line).to_dict()
+    assert before - 1 <= data["time"] <= datetime.now(UTC).timestamp() * 1000
+    assert data["unmapped"]["time_inferred"] == ["time"]
+    modified = datetime(2026, 3, 1, tzinfo=UTC)
+    (data,) = all_dicts(log(line, modified=modified))
+    assert data["time"] == modified.timestamp() * 1000
+
+
+def test_structured_data_becomes_nested_dicts():
+    event = ls.parse('<165>1 2026-12-25T10:00:00Z web1 app 7 ID1 [a@1 x="say \\"hi\\"" x="2"][__proto__ é="\\]"] hello')
+    assert event.format == "syslog5424"
+    data = event.to_dict()
+    assert data["message"] == "hello"
+    assert data["unmapped"] == {
+        "pid": "7",
+        "msgid": "ID1",
+        "structured_data": {"__proto__": {"é": "]"}, "a@1": {"x": ['say "hi"', "2"]}},
+        "parse_warnings": ["nonstandard_header"],
+    }
+    assert json.loads(event.to_json()) == data
+
+
+def test_a_file_may_mix_syslog_formats(log):
+    old = "Dec 25 10:00:00 web1 kernel: usb 1-1: new device"
+    new = "<34>1 2026-12-25T10:00:00Z 192.0.2.7 app - - - hello"
+    ssh = "Dec 25 10:00:00 web1 sshd[7]: Failed password for root from 203.0.113.9 port 4711 ssh2"
+    (batch,) = ls.parse_file(
+        log(f"{old}\n{old}\n{new}\n{ssh}\nhello\n", modified=datetime(2026, 12, 25, 12, tzinfo=UTC))
+    )
+    assert batch.format == "syslog3164"
+    assert [event["class_uid"] for event in batch.to_dicts()] == [0, 0, 0, 3002]
+    assert [error.line_number for error in batch.errors] == [5]
+    frame = pl.DataFrame(batch.to_arrow())
+    assert frame["device_hostname"].to_list() == ["web1", "web1", None, "web1"]
+    assert frame["device_ip"].to_list() == [None, None, "192.0.2.7", None]
+    # Naming the format means that format only.
+    (batch,) = ls.parse_file(log(f"{old}\n{new}\n"), format="syslog3164")
+    assert [error.reason for error in batch.errors] == ["missing_header"]
 
 
 def test_file_with_good_bad_and_blank_lines(log):
@@ -182,5 +238,5 @@ def test_an_empty_file_has_no_batches(log):
 
 def test_versions():
     assert ls.OCSF_VERSION == "1.10.0"
-    assert ls.FORMATS == ("authlog",)
+    assert ls.FORMATS == ("authlog", "syslog3164", "syslog5424")
     assert ls.__version__

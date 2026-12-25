@@ -1,4 +1,6 @@
 use crate::json::JsonSink;
+use crate::rfc5424::StructuredData;
+use crate::scan::is_ip;
 use crate::sink::Sink;
 use crate::time::EventTime;
 
@@ -111,6 +113,10 @@ pub struct Warnings {
     pub ambiguous_fields: bool,
     pub invalid_utf8: bool,
     pub control_characters: bool,
+    /// The header breaks a rule of its RFC, but what it means is clear.
+    pub nonstandard_header: bool,
+    /// The structured data could not be read and was left in the message.
+    pub malformed_structured_data: bool,
 }
 
 impl Warnings {
@@ -119,6 +125,8 @@ impl Warnings {
             self.ambiguous_fields.then_some("ambiguous_fields"),
             self.invalid_utf8.then_some("invalid_utf8"),
             self.control_characters.then_some("control_characters"),
+            self.nonstandard_header.then_some("nonstandard_header"),
+            self.malformed_structured_data.then_some("malformed_structured_data"),
         ]
         .into_iter()
         .flatten()
@@ -158,6 +166,9 @@ pub struct Event<'a> {
     pub user_missing: bool,
     /// Fields that have no place in the OCSF class.
     pub extra: Vec<(&'static str, &'a str)>,
+    pub structured_data: StructuredData<'a>,
+    /// Version of the syslog protocol, if the line says so.
+    pub log_version: Option<&'static str>,
     pub warnings: Warnings,
 }
 
@@ -175,11 +186,23 @@ impl<'a> Event<'a> {
         NAMES.get(usize::from(self.facility?)).copied()
     }
 
-    /// Host that wrote the log, for classes that describe a connection to it.
+    /// The host that wrote the log. Both syslog RFCs let it give an address instead
+    /// of a name.
+    pub fn device(&self) -> Endpoint<'a> {
+        match self.host {
+            Some(host) if is_ip(host) => Endpoint { ip: Some(host), ..Endpoint::default() },
+            host => Endpoint { hostname: host, ..Endpoint::default() },
+        }
+    }
+
+    /// Where the connection went: the host that wrote the log, for classes that describe a connection to it.
     pub fn destination(&self) -> Endpoint<'a> {
         match self.class {
             Class::Base => self.dst,
-            _ => Endpoint { hostname: self.dst.hostname.or(self.host), ..self.dst },
+            _ => {
+                let device = self.device();
+                Endpoint { ip: self.dst.ip.or(device.ip), hostname: self.dst.hostname.or(device.hostname), ..self.dst }
+            }
         }
     }
 
@@ -217,9 +240,11 @@ impl<'a> Event<'a> {
         }
         sink.text("message", self.message)?;
         self.write_metadata(sink)?;
-        if let Some(host) = self.host {
+        let device = self.device();
+        if !device.is_empty() {
             sink.begin("device")?;
-            sink.text("hostname", host)?;
+            optional(sink, "hostname", device.hostname)?;
+            optional(sink, "ip", device.ip)?;
             sink.int("type_id", 0)?;
             sink.end()?;
         }
@@ -264,19 +289,25 @@ impl<'a> Event<'a> {
         sink.end()?;
         sink.text("event_code", self.code)?;
         sink.text("log_format", "syslog")?;
+        optional(sink, "log_version", self.log_version)?;
         optional(sink, "log_provider", self.program)?;
         if let (Some(facility), Some(name)) = (self.facility, self.facility_name()) {
             sink.int("log_facility_id", facility.into())?;
             sink.text("log_facility", name)?;
         }
-        sink.text("original_time", self.time.original)?;
+        optional(sink, "original_time", self.time.original)?;
         sink.end()
     }
 
     fn write_unmapped<S: Sink>(&self, sink: &mut S) -> Result<(), S::Error> {
         optional(sink, "pid", self.pid)?;
         for (key, value) in &self.extra {
-            sink.text(key, value)?;
+            sink.text(*key, value)?;
+        }
+        if !self.structured_data.is_empty() {
+            sink.begin("structured_data")?;
+            self.structured_data.write(sink)?;
+            sink.end()?;
         }
         if self.invalid_user {
             sink.flag("invalid_user", true)?;

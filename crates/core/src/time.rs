@@ -29,6 +29,8 @@ impl Zone {
 /// Which parts of the time were not in the log line.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Inferred {
+    /// There was no time at all, so the reference was used.
+    pub time: bool,
     pub year: bool,
     pub timezone: bool,
     /// The clock showed this time twice, or never. The usual reading was used.
@@ -40,6 +42,7 @@ pub struct Inferred {
 impl Inferred {
     pub fn names(self) -> impl Iterator<Item = &'static str> + Clone {
         [
+            self.time.then_some("time"),
             self.year.then_some("year"),
             self.timezone.then_some("timezone"),
             self.dst.then_some("dst"),
@@ -54,8 +57,17 @@ impl Inferred {
 pub struct EventTime<'a> {
     pub epoch_ms: i64,
     pub offset_minutes: Option<i32>,
-    pub original: &'a str,
+    /// The time as written, if there was one.
+    pub original: Option<&'a str>,
     pub inferred: Inferred,
+}
+
+impl EventTime<'_> {
+    /// For lines that say nothing about when they were written.
+    pub fn missing(options: &Options) -> Self {
+        let inferred = Inferred { time: true, ..Inferred::default() };
+        Self { epoch_ms: options.reference_ms, offset_minutes: None, original: None, inferred }
+    }
 }
 
 /// A timestamp as written, with every field already checked to be a number.
@@ -75,6 +87,19 @@ pub struct Stamp<'a> {
 impl<'a> Stamp<'a> {
     pub fn take(text: &'a str) -> Option<(Self, &'a str)> {
         if text.as_bytes().first()?.is_ascii_digit() { Self::iso(text) } else { Self::bsd(text) }
+    }
+
+    pub fn has_zone(&self) -> bool {
+        self.offset.is_some()
+    }
+
+    /// RFC 5424 section 6.2.3: no leap seconds, at most six decimals, and a colon
+    /// in the offset. `iso` accepts a little more.
+    pub fn is_rfc5424(&self) -> bool {
+        let decimals =
+            self.original.split_once('.').map_or(0, |(_, rest)| rest.bytes().take_while(u8::is_ascii_digit).count());
+        let colon = self.original.ends_with('Z') || self.original.as_bytes().iter().rev().nth(2) == Some(&b':');
+        self.second < 60 && decimals <= 6 && colon
     }
 
     /// Only used to choose the better error message.
@@ -200,7 +225,7 @@ impl<'a> Stamp<'a> {
         EventTime {
             epoch_ms: at.as_millisecond(),
             offset_minutes: offset.and_then(|o| o.seconds().checked_div(60)),
-            original: self.original,
+            original: Some(self.original),
             inferred,
         }
     }

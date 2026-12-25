@@ -1,21 +1,39 @@
 //! The part of a syslog file line before the message.
+use crate::Options;
 use crate::Reason;
-use crate::scan::{is_number, token};
-use crate::time::Stamp;
+use crate::scan::{is_host_name, is_ip, is_number, token};
+use crate::time::{EventTime, Stamp};
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Header<'a> {
     pub priority: Option<u8>,
-    pub stamp: Stamp<'a>,
+    /// None if the line has no usable time.
+    pub stamp: Option<Stamp<'a>>,
     pub host: Option<&'a str>,
     pub program: Option<&'a str>,
     pub pid: Option<&'a str>,
     pub message: &'a str,
 }
 
+impl<'a> Header<'a> {
+    pub fn time(&self, options: &Options) -> Option<EventTime<'a>> {
+        self.stamp.as_ref().map_or_else(|| Some(EventTime::missing(options)), |stamp| stamp.resolve(options))
+    }
+
+    /// With a priority there is no doubt. Without one, the traditional timestamp,
+    /// a host and a `tag:` are needed: many applications start their lines with an
+    /// ISO time, a level and a `name:`.
+    pub fn is_clearly_rfc3164(&self) -> bool {
+        let traditional = self.stamp.as_ref().is_some_and(|stamp| !stamp.has_zone());
+        let host = self.host.is_some_and(|host| is_host_name(host) || is_ip(host));
+        self.priority.is_some() || (traditional && host && self.program.is_some())
+    }
+}
+
 pub fn parse(text: &str) -> Option<Header<'_>> {
     let (priority, rest) = priority(text)?;
     let (stamp, rest) = Stamp::take(rest)?;
+    let stamp = Some(stamp);
     let rest = rest.strip_prefix(' ')?;
     let (first, after) = token(rest);
     if first.is_empty() || first.bytes().any(|b| b.is_ascii_control()) {
@@ -38,13 +56,20 @@ pub fn failure(text: &str) -> Reason {
     if Stamp::looks_like_one(after) { Reason::BadTimestamp } else { Reason::MissingHeader }
 }
 
+/// RFC 3164 section 4.3.2: a line with a priority but no valid time is all content.
+pub fn content_only(text: &str) -> Option<Header<'_>> {
+    let (priority, message) = priority(text)?;
+    priority.is_some().then_some(Header { priority, message, ..Header::default() })
+}
+
 /// `<PRI>` is optional because rsyslog's file format leaves it out.
-fn priority(text: &str) -> Option<(Option<u8>, &str)> {
+pub fn priority(text: &str) -> Option<(Option<u8>, &str)> {
     let Some(rest) = text.strip_prefix('<') else {
         return Some((None, text));
     };
     let (digits, rest) = rest.split_once('>')?;
-    if digits.len() > 3 || !is_number(digits) {
+    // Leading zeros are not allowed (RFC 3164 section 4.1.1, RFC 5424 section 6.2.1).
+    if digits.len() > 3 || !is_number(digits) || (digits.starts_with('0') && digits != "0") {
         return None;
     }
     let value: u8 = digits.parse().ok()?;

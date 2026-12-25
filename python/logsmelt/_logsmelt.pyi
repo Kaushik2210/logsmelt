@@ -8,11 +8,19 @@ FORMATS: tuple[str, ...]
 
 @final
 class Limits:
-    def __new__(cls, *, max_line_bytes: int | None = None, max_decompressed_bytes: int | None = None) -> Limits: ...
+    def __new__(
+        cls,
+        *,
+        max_line_bytes: int | None = None,
+        max_decompressed_bytes: int | None = None,
+        max_fields: int | None = None,
+    ) -> Limits: ...
     @property
     def max_line_bytes(self) -> int: ...
     @property
     def max_decompressed_bytes(self) -> int: ...
+    @property
+    def max_fields(self) -> int: ...
 
 @final
 class ParseError:
