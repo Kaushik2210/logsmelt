@@ -1,6 +1,6 @@
 """Writes a synthetic log. Same arguments, same bytes.
 
-python bench/make_log.py PATH COUNT [authlog|syslog3164|syslog5424]
+python bench/make_log.py PATH COUNT [authlog|syslog3164|syslog5424|combined]
 """
 
 import random
@@ -58,10 +58,42 @@ def syslog(count: int, new: bool):
             yield f"<{priority}>Dec 24 {clock} web1 {tag}: {message}\n"
 
 
+AGENTS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+    "curl/8.9.1",
+    "-",
+]
+
+
+def combined(count: int):
+    """A small shop: pages, images, an API and one request in ten from a scanner."""
+    rng = random.Random(7)
+    for i in range(count):
+        ip = f"203.0.113.{rng.randrange(1, 255)}"
+        kinds = [
+            (40, "-", f"GET /assets/img/{i % 900}.webp HTTP/2.0", 200, "https://shop.example/"),
+            (25, "-", f"GET /products?category={i % 40}&page={i % 9} HTTP/2.0", 200, "https://shop.example/"),
+            (15, "-", "POST /api/cart HTTP/1.1", 201, "https://shop.example/cart"),
+            (10, "alice", f"GET /admin/orders/{i} HTTP/1.1", 304, "-"),
+            (6, "-", "GET /wp-login.php HTTP/1.1", 404, "-"),
+            (2, "-", r"GET /?q=%27%20OR\x221\x22=\x221 HTTP/1.1", 400, "-"),
+            (2, "-", r"\x16\x03\x01\x02\x00\x01\x00", 400, "-"),
+        ]
+        _, user, request, status, referrer = rng.choices(kinds, [weight for weight, *_ in kinds])[0]
+        seconds = i // 10
+        clock = f"{seconds // 3600 % 24:02}:{seconds // 60 % 60:02}:{seconds % 60:02}"
+        yield (
+            f'{ip} - {user} [24/Dec/2026:{clock} +0000] "{request}" {status} {rng.randrange(90000)} '
+            f'"{referrer}" "{rng.choice(AGENTS)}"\n'
+        )
+
+
 FORMATS = {
     "authlog": authlog,
     "syslog3164": lambda count: syslog(count, new=False),
     "syslog5424": lambda count: syslog(count, new=True),
+    "combined": combined,
 }
 
 

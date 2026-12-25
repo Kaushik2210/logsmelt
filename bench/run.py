@@ -1,6 +1,6 @@
 """Speed and peak memory against slogparse and a plain regex.
 
-    python bench/run.py [--format authlog|syslog3164|syslog5424] [--slogparse DIR]
+    python bench/run.py [--format authlog|syslog3164|syslog5424|combined] [--slogparse DIR]
 
 DIR is a checkout of https://github.com/cwccie/slogparse (it is not on PyPI).
 Each case runs in its own process, so peak memory belongs to that case. Every
@@ -53,7 +53,26 @@ def regex_dict_5424(line):
     return with_message(fields)
 
 
+ACCESS = re.compile(
+    r'(?P<ip>\S+) (?P<ident>\S+) (?P<user>.*?) \[(?P<time>[^\]]+)\] "(?P<request>(?:[^"\\]|\\.)*)" '
+    r'(?P<status>\d{3}) (?P<size>\d+|-)(?: "(?P<referrer>(?:[^"\\]|\\.)*)" "(?P<agent>(?:[^"\\]|\\.)*)")?'
+)
+REQUEST = re.compile(r"(?P<method>\S+) (?P<path>[^? ]*)(?:\?(?P<query>\S*))? HTTP/(?P<version>\S+)")
+
+
+def regex_dict_access(line):
+    access = ACCESS.match(line)
+    if not access:
+        return None
+    fields = access.groupdict()
+    if request := REQUEST.fullmatch(fields["request"]):
+        fields.update(request.groupdict())
+    return fields
+
+
 def regex_dict(line):
+    if line[0].isdigit():
+        return regex_dict_access(line)
     if line.startswith("1 ", line.find(">") + 1):
         return regex_dict_5424(line)
     header = HEADER.match(line)
@@ -165,7 +184,7 @@ def child(name, path, repeats):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--slogparse", type=Path)
-    parser.add_argument("--format", choices=("authlog", "syslog3164", "syslog5424"), default="authlog")
+    parser.add_argument("--format", choices=("authlog", "syslog3164", "syslog5424", "combined"), default="authlog")
     parser.add_argument("--lines", type=int, default=600_000, help="for logsmelt; slower tools get fewer")
     parser.add_argument("--child", nargs=3, help=argparse.SUPPRESS)
     args = parser.parse_args()
