@@ -29,6 +29,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "combined"
+path = "fuzz_targets/combined.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "message"
 path = "fuzz_targets/message.rs"
 test = false
