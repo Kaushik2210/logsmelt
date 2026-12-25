@@ -2,7 +2,7 @@
 
 Turns security logs into [OCSF](https://schema.ocsf.io/1.10.0/) 1.10.0 events. The parser is written in Rust and used from Python. It assumes that whoever wrote the log may be attacking you.
 
-**Status: early.** It reads Linux `auth.log` and general syslog so far, and is not on PyPI yet.
+**Status: early.** It reads Linux `auth.log`, general syslog, and nginx and Apache access logs so far, and is not on PyPI yet.
 
 ## Quickstart
 
@@ -42,16 +42,16 @@ pl.concat(frames).filter(pl.col("status") == "Failure").group_by("src_ip").len()
 | Linux auth.log: sshd, PAM, sudo, su | `authlog` | Works |
 | Syslog RFC 3164, with or without the `<PRI>` prefix | `syslog3164` | Works |
 | Syslog RFC 5424, with structured data | `syslog5424` | Works |
-| nginx and Apache combined | | Planned |
+| nginx and Apache access logs: combined and common | `combined` | Works |
 | CEF | | Planned |
 | LEEF | | Planned |
 | AWS CloudTrail | | Planned |
 
-The format is detected if you do not name it. A file may mix all three: an sshd line gets the same event whichever header it has. RFC 5424 structured data ends up in `unmapped.structured_data`.
+The format is detected if you do not name it. A file may mix them: an sshd line gets the same event whichever header it has. RFC 5424 structured data ends up in `unmapped.structured_data`.
 
 ## What happens to each line
 
-- **Understood:** an Authentication (3002) or SSH Activity (4007) event.
+- **Understood:** an Authentication (3002), SSH Activity (4007) or HTTP Activity (4002) event.
 - **Valid header, unknown message:** a Base Event (0) holding the whole message.
 - **Not readable:** an error with the line number, a reason and the raw line. The run continues.
 
@@ -62,6 +62,8 @@ The original line is always kept in `raw_data`, and fields OCSF has no place for
 ## Hostile input
 
 An SSH client picks its own user name, and the name can contain spaces. Someone logging in as `x from 10.0.0.1 port 22 ssh2` can make a simple parser report the wrong address. logsmelt reads the address from the end, where sshd writes it. If a line can be read in more than one way, it is marked `ambiguous_fields` in `unmapped.parse_warnings`, and values that cannot be trusted are left out.
+
+Web clients choose the URL, the user name, the referrer and the user agent. nginx and Apache escape the quotes in them, and logsmelt relies on that to find where each field ends, then undoes the escapes. A user name is only what the client claimed: after a 401 it is marked `unverified_user`, but nginx also logs names it never checked.
 
 - No `unsafe` code and no regular expressions in the parser.
 - Line length (64 KiB), key-value fields per line (1,024) and decompressed size (8 GiB) are limited. Change them with `Limits`.
@@ -102,6 +104,9 @@ Run it yourself: `python bench/run.py --format syslog5424 --slogparse PATH_TO_CH
 - **Syslog without `<PRI>` and with ISO times is not detected**, because many applications log in the same shape. Pass `format="syslog3164"`. auth.log lines are still recognised by their program.
 - **It reads files, not the network.** Messages with a byte count in front (RFC 6587 octet counting) and messages containing newlines are not supported.
 - **Message wording** was taken from the source of OpenSSH 10.6, Linux-PAM, sudo and util-linux. Everything has been tested on synthetic lines only, not on real production logs. Other wording becomes a Base Event.
+- **Access logs must use the default escaping.** With nginx's `escape=none`, or httpd before 2.0.46, a client can forge fields and no parser can tell.
+- **Custom access log formats are not supported.** Fields after the user agent are kept as text in `unmapped.extra_fields`, so nginx's common `$http_x_forwarded_for` is not used as an address. Formats that start with the server name (`vhost_combined`) are not detected; if you name the format, the client is left in `unmapped.client_fields`.
+- **Access logs sent through syslog** become Base Events, with the access line as the message.
 - **`su` from the shadow package** is recognised only through its PAM lines.
 - **Severity is 0 (Unknown)** unless the line starts with a syslog priority. logsmelt does not score events.
 - **Forking after using threads can hang.** With `multiprocessing`, use the `spawn` start method.
@@ -114,7 +119,7 @@ Run it yourself: `python bench/run.py --format syslog5424 --slogparse PATH_TO_CH
 $ pip install . --group dev
 $ cargo test -p logsmelt-core
 $ python -m pytest
-$ cargo +nightly fuzz run forged_address    # Linux; also: line, syslog5424, message, reader
+$ cargo +nightly fuzz run forged_address    # Linux; also: line, syslog5424, combined, message, reader
 ```
 
 Golden events are checked with [ocsf-toolkit](https://github.com/ocsf/ocsf-toolkit/releases/tag/v0.9.0). Put it on your `PATH` or set `OCSF_TOOLKIT`; without it that test is skipped. After an intended change in output, run `python tests/test_golden.py` and review the diff.

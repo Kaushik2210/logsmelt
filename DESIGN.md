@@ -1,6 +1,6 @@
 # Design: security logs to OCSF, Rust core, Python API
 
-Status: phases 1 (auth.log) and 2 (syslog) are built. Sections 1 to 6 are the plan from before phase 1, researched 2026-12-25.
+Status: phases 1 (auth.log), 2 (syslog) and 3 (nginx and Apache) are built. Sections 1 to 6 are the plan from before phase 1, researched 2026-12-25.
 
 ## 1. Summary
 
@@ -210,11 +210,37 @@ Both give a Base Event (0), unless the program is sshd, sudo, su or a PAM user: 
 - RFC 3164 needs a priority, a time and a host. Without a priority, the time must be the traditional kind and a `tag:` must follow. `2026-12-25T10:00:00Z INFO server: started` looks like syslog, but is how many applications log, so it stays `unknown`. Pass `format="syslog3164"` for such files if they really are syslog.
 - A file gets the format that most of its first 1,000 lines show. A later line that does not fit is checked for the other formats before it counts as an error, since collectors often mix both kinds. This applies only to `auto`; a named format is never swapped for another.
 
+### Phase 3: nginx and Apache combined
+
+Both servers write the same fields, so there is one format, `combined`. It also reads Common Log Format, which is the same without the last two fields. The field order comes from the documentation of [httpd](https://httpd.apache.org/docs/2.4/logs.html) and [nginx](https://nginx.org/en/docs/http/ngx_http_log_module.html), and the escaping from their source (httpd 2.4.72, nginx 1.31.11). Every line gives an HTTP Activity (4002) event.
+
+| Field | Goes to |
+|---|---|
+| Client address or name | `src_endpoint.ip` or `src_endpoint.hostname`; `unix:` goes to `unmapped.client` |
+| Identity (`%l`) | `unmapped.ident` |
+| User | `actor.user.name` |
+| Time | `time`, `timezone_offset`, `metadata.original_time` |
+| Request line | `message` as written; method, URL and version in `http_request` |
+| Status | `http_response.code`, `status_code`; 100 to 399 is Success, 400 and above is Failure |
+| Size | `http_response.body_length`; httpd's `-` means 0 |
+| Referer, User-Agent | `http_request.referrer`, `http_request.user_agent` |
+| Anything after them | `unmapped.extra_fields`, as written |
+
+- **The server is not named.** Nothing in the line says whether nginx or httpd wrote it, so `metadata.product.name` is `web server`.
+- **Escapes are undone after splitting.** Both servers escape every quote a client sends, so an unescaped quote is a real boundary. They do not escape spaces or brackets in the user name. A user name can therefore hold a complete fake line, but not the quote that would make it count.
+- **An escape that is not valid text is left as written** and flagged as `undecoded_escape`. Percent-encoding is never undone, because that would hide how the request was written.
+- **A user name is only a claim.** httpd's documentation says not to trust it when the status is 401, so it is then flagged as `unverified_user`. nginx logs whatever name was sent, even where no login is required, and the line does not show that.
+- **Unknown methods** get activity 99 with the method in `activity_name`. The validator rejects an `http_method` that is not in OCSF's list.
+- **Something that is not HTTP**, such as a TLS handshake on a plain port, is still an event. It has the response but no method or URL, and activity 0.
+- **nginx writes status `000` or `009`** when it sent none. The code is kept and no `status_id` is set.
+- **A server name in front** (`%v:%p %h %l %u ...`, Debian's `vhost_combined`) makes it unclear which part is the client. Auto-detection says `unknown`. If the format is named, the event has no client or user, keeps them in `unmapped.client_fields` and is flagged as `ambiguous_fields`.
+
+**ocsf-mapper has an nginx mapping, so I tested its pattern [run].** It does not match 13 of the 27 readable lines in our golden files, and its streaming function skips such lines without an error. Seven are httpd-only or Common Log Format, which it does not claim to read. The other six are lines nginx can write: TLS probes, empty requests, HTTP/0.9, extra fields, cut-off lines and any user name with a space. A client could use the last one to keep its requests out of the output.
+
 ### Later formats (confirmed again at the start of each phase)
 
 | Format | Default class | Notes |
 |---|---|---|
-| nginx / Apache | HTTP Activity 4002 | Activity from the HTTP method; status 400 and above is Failure |
 | CEF, LEEF | **Open question** | See below |
 | CloudTrail | API Activity 6003 | `ConsoleLogin` to 3002, user changes to 3007, group changes to 3006 |
 
@@ -259,7 +285,7 @@ Phase 1 found two more ways in. A directory name containing ` ; USER=nobody ; CO
 
 | Risk | Response |
 |---|---|
-| Tenzir ships a small, embeddable, cross-platform library | Check again at the start of each phase. This is the biggest risk. Phase 2 check: not yet, 7.0.0 is still 133 to 178 MB with no Windows build |
+| Tenzir ships a small, embeddable, cross-platform library | Check again at the start of each phase. This is the biggest risk. Phase 3 check: not yet, 7.0.0 is still 133 to 178 MB with no Windows build |
 | Nobody needs it | Show Phase 1 to a few SOC analysts before building Phase 2 |
 | Dict output is not much faster than Python | Measure it in Phase 1; recommend JSON lines or Arrow in the docs |
 | OCSF changes often | One pinned version, upgraded on purpose with a golden file diff |
