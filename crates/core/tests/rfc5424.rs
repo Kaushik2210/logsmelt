@@ -244,6 +244,16 @@ fn detection_needs_a_complete_header() {
     let detected = |line: &str| detect(&Line::new(line.as_bytes()));
     assert_eq!(detected("<34>1 - - - - - -"), Some(Format::Syslog5424));
     assert_eq!(detected("<34>1 2003-10-11T22:14:15Z h a - - [x@1] m"), Some(Format::Syslog5424));
+    // Cut off on the way, as section 6.1 allows. The header still says what it is.
+    let cut = r#"<34>1 2003-10-11T22:14:15Z h a - - [x@1 y="cut o"#;
+    assert_eq!(detected(cut), Some(Format::Syslog5424));
+    let e = event(cut);
+    assert_eq!(e["time"], 1_065_910_455_000_i64);
+    assert_eq!(e["unmapped"]["parse_warnings"], json!(["malformed_structured_data"]));
+    // Also in a file that is mostly the older format, where any text may follow the
+    // priority: the time in the line must not be replaced by a guess.
+    let mostly_old = Options { format: Some(Format::Syslog3164), mixed: true, ..options() };
+    assert_eq!(event_with(cut.as_bytes(), &mostly_old)["time"], 1_065_910_455_000_i64);
     for line in ["<34>1 one two three four five six", "<34>1 - - - - -", "<34>2 - - - - - -", "1 - - - - - -"] {
         assert_eq!(detected(line), None, "{line}");
         assert_eq!(reason_with(line.as_bytes(), &options()), Reason::UnknownFormat);

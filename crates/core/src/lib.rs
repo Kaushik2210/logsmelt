@@ -110,8 +110,9 @@ pub fn detect(line: &Line<'_>) -> Option<Format> {
     is_rfc5424(text).then_some(Format::Syslog5424)
 }
 
+/// The header is enough: the structured data may be cut off (RFC 5424 section 6.1).
 fn is_rfc5424(text: &str) -> bool {
-    rfc5424::parse(text, usize::MAX).is_ok_and(|message| !message.malformed_data)
+    rfc5424::parse(text, usize::MAX).is_ok()
 }
 
 /// True if the line has the outer structure of `format`, whatever its message.
