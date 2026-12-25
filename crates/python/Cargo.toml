@@ -1,0 +1,15 @@
+[package]
+name = "logsmelt-python"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "_logsmelt"
+crate-type = ["cdylib"]
+
+[dependencies]
+[lints]
+workspace = true
