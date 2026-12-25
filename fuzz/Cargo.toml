@@ -15,8 +15,15 @@ serde_json = "1.0.157"
 [workspace]
 
 [[bin]]
-name = "authlog"
-path = "fuzz_targets/authlog.rs"
+name = "line"
+path = "fuzz_targets/line.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "syslog5424"
+path = "fuzz_targets/syslog5424.rs"
 test = false
 doc = false
 bench = false

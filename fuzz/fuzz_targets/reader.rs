@@ -6,7 +6,7 @@ use std::io::Cursor;
 
 fuzz_target!(|input: (u8, u16, &[u8])| {
     let (max_line, max_total, data) = input;
-    let limits = Limits { max_line_bytes: usize::from(max_line), max_decompressed_bytes: u64::from(max_total) };
+    let limits = Limits { max_line_bytes: usize::from(max_line), max_decompressed_bytes: u64::from(max_total), max_fields: 1024 };
     let mut reader = Reader::new(Cursor::new(data.to_vec()), limits).expect("memory cannot fail");
     let mut previous = 0;
     let mut total = 0;
