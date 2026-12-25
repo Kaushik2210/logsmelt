@@ -1,6 +1,7 @@
 //! The part of a syslog file line before the message.
 use crate::Options;
 use crate::Reason;
+use crate::cef;
 use crate::scan::{is_host_name, is_ip, is_number, token};
 use crate::time::{EventTime, Stamp};
 
@@ -35,6 +36,10 @@ pub fn parse(text: &str) -> Option<Header<'_>> {
     let (stamp, rest) = Stamp::take(rest)?;
     let stamp = Some(stamp);
     let rest = rest.strip_prefix(' ')?;
+    // CEF is a message without a tag, though its first word may look like one.
+    if cef::starts(rest) {
+        return Some(Header { priority, stamp, message: rest, ..Header::default() });
+    }
     let (first, after) = token(rest);
     if first.is_empty() || first.bytes().any(|b| b.is_ascii_control()) {
         return None;
@@ -42,6 +47,9 @@ pub fn parse(text: &str) -> Option<Header<'_>> {
     // Some setups leave the host out, so the first word is already the tag.
     if let Some((program, pid)) = tag(first) {
         return Some(Header { priority, stamp, host: None, program: Some(program), pid, message: after });
+    }
+    if cef::starts(after) {
+        return Some(Header { priority, stamp, host: Some(first), message: after, ..Header::default() });
     }
     let (second, message) = token(after);
     Some(match tag(second) {

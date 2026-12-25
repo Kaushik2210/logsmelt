@@ -41,7 +41,7 @@ impl Reason {
             Reason::MissingHeader => "the line does not start with the header that this format requires",
             Reason::MissingFields => "the line does not have the fields that this format requires",
             Reason::BadTimestamp => "the timestamp is not a real date and time",
-            Reason::UnsupportedVersion => "only version 1 of the RFC 5424 format is known",
+            Reason::UnsupportedVersion => "this version of the format is not known",
             Reason::TooManyFields => "the line has more fields than max_fields allows",
             Reason::LineTooLong => "the line is longer than max_line_bytes; raw holds only its start",
             Reason::DecompressedTooLarge => {

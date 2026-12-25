@@ -1,3 +1,4 @@
+use crate::cef::Cef;
 use crate::combined::{Http, Url};
 use crate::json::JsonSink;
 use crate::line::Line;
@@ -15,6 +16,7 @@ pub enum Class {
     Authentication,
     SshActivity,
     HttpActivity,
+    NetworkActivity,
 }
 
 impl Class {
@@ -24,6 +26,7 @@ impl Class {
             Class::Authentication => 3002,
             Class::SshActivity => 4007,
             Class::HttpActivity => 4002,
+            Class::NetworkActivity => 4001,
         }
     }
 
@@ -31,7 +34,7 @@ impl Class {
         match self {
             Class::Base => 0,
             Class::Authentication => 3,
-            Class::SshActivity | Class::HttpActivity => 4,
+            Class::SshActivity | Class::HttpActivity | Class::NetworkActivity => 4,
         }
     }
 }
@@ -125,6 +128,13 @@ pub struct Warnings {
     pub unverified_user: bool,
     /// An escape does not stand for valid text, so its field is kept as written.
     pub undecoded_escape: bool,
+    /// An `=` in a CEF value was not escaped. The sender may not escape at all, and
+    /// then text in one value can pose as another field.
+    pub unescaped_equals: bool,
+    /// The event carries a time that could not be read, so another one was used.
+    pub unreadable_time: bool,
+    /// The message starts like CEF but could not be read as that.
+    pub malformed_cef: bool,
 }
 
 impl Warnings {
@@ -137,6 +147,9 @@ impl Warnings {
             self.malformed_structured_data.then_some("malformed_structured_data"),
             self.unverified_user.then_some("unverified_user"),
             self.undecoded_escape.then_some("undecoded_escape"),
+            self.unescaped_equals.then_some("unescaped_equals"),
+            self.unreadable_time.then_some("unreadable_time"),
+            self.malformed_cef.then_some("malformed_cef"),
         ]
         .into_iter()
         .flatten()
@@ -148,18 +161,21 @@ impl Warnings {
 pub struct Event<'a> {
     pub class: Class,
     pub activity_id: i64,
-    pub code: &'static str,
-    pub product: &'a str,
+    /// `Event::code`, `product`, `message` and `status_detail` cover every format.
+    pub(crate) code: &'static str,
+    pub(crate) product: &'a str,
     pub time: EventTime<'a>,
     pub severity_id: i64,
     pub facility: Option<u8>,
     pub status: Option<Status<'a>>,
     pub status_code: Option<&'a str>,
-    pub status_detail: Option<&'a str>,
-    pub message: &'a str,
+    pub(crate) status_detail: Option<&'a str>,
+    pub(crate) message: &'a str,
     pub raw: &'a str,
     pub invalid_bytes: Option<&'a [u8]>,
     pub host: Option<&'a str>,
+    /// Only if the line gives it apart from `host`.
+    pub device_ip: Option<&'a str>,
     pub program: Option<&'a str>,
     pub pid: Option<&'a str>,
     pub user: User<'a>,
@@ -178,9 +194,10 @@ pub struct Event<'a> {
     /// Fields that have no place in the OCSF class.
     pub extra: Vec<(&'static str, &'a str)>,
     pub structured_data: StructuredData<'a>,
-    /// Version of the syslog protocol, if the line says so.
-    pub log_version: Option<&'static str>,
+    /// Version of the syslog protocol or of CEF, if the line says so.
+    pub log_version: Option<&'a str>,
     pub http: Option<Box<Http<'a>>>,
+    pub cef: Option<Box<Cef<'a>>>,
     pub warnings: Warnings,
 }
 
@@ -202,6 +219,7 @@ impl<'a> Event<'a> {
             raw: line.text(),
             invalid_bytes: line.invalid_bytes(),
             host: None,
+            device_ip: None,
             program: None,
             pid: None,
             user: User::default(),
@@ -218,6 +236,7 @@ impl<'a> Event<'a> {
             structured_data: StructuredData::default(),
             log_version: None,
             http: None,
+            cef: None,
             warnings: Warnings {
                 invalid_utf8: line.invalid_bytes().is_some(),
                 control_characters: has_control(line.text()),
@@ -227,7 +246,30 @@ impl<'a> Event<'a> {
     }
 
     pub fn actor(&self) -> User<'_> {
-        self.http.as_ref().map_or(self.actor, |http| http.user())
+        match (&self.http, &self.cef) {
+            (Some(http), _) => http.user(),
+            (_, Some(cef)) => cef.user(),
+            _ => self.actor,
+        }
+    }
+
+    pub fn code(&self) -> Option<&str> {
+        match &self.cef {
+            Some(cef) => (!cef.class_id.is_empty()).then_some(cef.class_id.as_ref()),
+            None => Some(self.code),
+        }
+    }
+
+    pub fn product(&self) -> &str {
+        self.cef.as_ref().map_or(self.product, |cef| if cef.product.is_empty() { "unknown" } else { &cef.product })
+    }
+
+    pub fn message(&self) -> &str {
+        self.cef.as_ref().map_or(self.message, |cef| cef.name.as_ref())
+    }
+
+    pub fn status_detail(&self) -> Option<&str> {
+        self.cef.as_ref().map_or(self.status_detail, |cef| cef.reason.as_deref())
     }
 
     /// Only for activities without a number in OCSF.
@@ -237,6 +279,7 @@ impl<'a> Event<'a> {
 
     fn log_format(&self) -> &'static str {
         match &self.http {
+            _ if self.cef.is_some() => "cef",
             None => "syslog",
             Some(http) if http.common => "common",
             Some(_) => "combined",
@@ -261,14 +304,14 @@ impl<'a> Event<'a> {
     pub fn device(&self) -> Endpoint<'a> {
         match self.host {
             Some(host) if is_ip(host) => Endpoint { ip: Some(host), ..Endpoint::default() },
-            host => Endpoint { hostname: host, ..Endpoint::default() },
+            host => Endpoint { hostname: host, ip: self.device_ip, port: None },
         }
     }
 
     /// Where the connection went: the host that wrote the log, for classes that describe a connection to it.
     pub fn destination(&self) -> Endpoint<'a> {
         match self.class {
-            Class::Base => self.dst,
+            Class::Base | Class::NetworkActivity => self.dst,
             _ => {
                 let device = self.device();
                 Endpoint { ip: self.dst.ip.or(device.ip), hostname: self.dst.hostname.or(device.hostname), ..self.dst }
@@ -305,11 +348,11 @@ impl<'a> Event<'a> {
             sink.text("status", status.name())?;
         }
         optional(sink, "status_code", self.status_code)?;
-        optional(sink, "status_detail", self.status_detail)?;
+        optional(sink, "status_detail", self.status_detail())?;
         if let Some(count) = self.count {
             sink.int("count", count.into())?;
         }
-        sink.text("message", self.message)?;
+        sink.text("message", self.message())?;
         self.write_metadata(sink)?;
         let device = self.device();
         if !device.is_empty() {
@@ -345,6 +388,9 @@ impl<'a> Event<'a> {
         if let Some(http) = &self.http {
             http.write(sink)?;
         }
+        if let Some(cef) = &self.cef {
+            cef.write(sink)?;
+        }
         sink.text("raw_data", self.raw)?;
         sink.begin("unmapped")?;
         self.write_unmapped(sink)?;
@@ -354,14 +400,20 @@ impl<'a> Event<'a> {
     fn write_metadata<S: Sink>(&self, sink: &mut S) -> Result<(), S::Error> {
         sink.begin("metadata")?;
         sink.text("version", OCSF_VERSION)?;
-        if self.host.is_some() || self.actor() != User::default() {
-            // The profile that `device`, and `actor` on SSH events, belong to.
-            sink.list("profiles", &mut ["host"].into_iter())?;
+        // The profiles that `device` and `actor`, and `action`, belong to.
+        let host = !self.device().is_empty() || self.actor() != User::default();
+        let control = self.cef.as_ref().is_some_and(|cef| cef.action().is_some());
+        if host || control {
+            let names = [host.then_some("host"), control.then_some("security_control")];
+            sink.list("profiles", &mut names.into_iter().flatten())?;
         }
         sink.begin("product")?;
-        sink.text("name", self.product)?;
+        sink.text("name", self.product())?;
+        if let Some(cef) = &self.cef {
+            cef.write_product(sink)?;
+        }
         sink.end()?;
-        sink.text("event_code", self.code)?;
+        optional(sink, "event_code", self.code())?;
         sink.text("log_format", self.log_format())?;
         optional(sink, "log_version", self.log_version)?;
         optional(sink, "log_provider", self.program)?;
@@ -370,6 +422,9 @@ impl<'a> Event<'a> {
             sink.text("log_facility", name)?;
         }
         optional(sink, "original_time", self.time.original)?;
+        if let Some(cef) = &self.cef {
+            cef.write_metadata(sink)?;
+        }
         sink.end()
     }
 
@@ -377,6 +432,9 @@ impl<'a> Event<'a> {
         optional(sink, "pid", self.pid)?;
         for (key, value) in &self.extra {
             sink.text(*key, value)?;
+        }
+        if let Some(cef) = &self.cef {
+            cef.write_unmapped(sink)?;
         }
         if !self.structured_data.is_empty() {
             sink.begin("structured_data")?;

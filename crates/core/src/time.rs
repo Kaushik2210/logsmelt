@@ -89,6 +89,10 @@ impl<'a> Stamp<'a> {
         if text.as_bytes().first()?.is_ascii_digit() { Self::iso(text) } else { Self::bsd(text) }
     }
 
+    pub fn original(&self) -> &'a str {
+        self.original
+    }
+
     pub fn has_zone(&self) -> bool {
         self.offset.is_some()
     }
@@ -139,6 +143,36 @@ impl<'a> Stamp<'a> {
             },
             rest,
         ))
+    }
+
+    /// CEF's `MMM dd [yyyy] HH:mm:ss[.SSS] [zzz]`.
+    pub fn cef(original: &'a str) -> Option<Self> {
+        let mut words = original.split_ascii_whitespace();
+        let month = month(words.next()?.as_bytes())?;
+        let day = words.next().filter(|day| day.len() <= 2)?;
+        let mut time = words.next()?;
+        let mut year = None;
+        if time.len() == 4 {
+            year = Some(digits(time.as_bytes())?.try_into().ok()?);
+            time = words.next()?;
+        }
+        let (time, fraction) = time.split_once('.').unwrap_or((time, "0"));
+        let (hour, minute, second) = clock(time.as_bytes())?;
+        let offset = match words.next() {
+            None => None,
+            Some(zone) => named_zone(zone)?,
+        };
+        words.next().is_none().then_some(Self {
+            original,
+            year,
+            month,
+            day: digits(day.as_bytes())?.try_into().ok()?,
+            hour,
+            minute,
+            second,
+            nanos: fraction_nanos(fraction)?,
+            offset,
+        })
     }
 
     /// Whether `clf` applies: the length and separators are right.
@@ -199,11 +233,7 @@ impl<'a> Stamp<'a> {
 
     pub fn resolve(&self, options: &Options) -> Option<EventTime<'a>> {
         let mut inferred = Inferred { leap_second: self.second == 60, ..Inferred::default() };
-        if let (Some(year), Some(offset)) = (self.year, self.offset) {
-            let at = offset.to_timestamp(self.civil(year)?).ok()?;
-            return Some(self.finish(at, Some(offset), inferred));
-        }
-        if let Some(year) = options.year {
+        if let Some(year) = self.year.or(options.year) {
             let (at, offset) = self.in_zone(year, &options.zone, &mut inferred)?;
             return Some(self.finish(at, offset, inferred));
         }
@@ -230,6 +260,9 @@ impl<'a> Stamp<'a> {
 
     fn in_zone(&self, year: i16, zone: &Zone, inferred: &mut Inferred) -> Option<(Timestamp, Option<Offset>)> {
         let civil = self.civil(year)?;
+        if let Some(offset) = self.offset {
+            return Some((offset.to_timestamp(civil).ok()?, Some(offset)));
+        }
         match zone {
             Zone::AssumedUtc => {
                 inferred.timezone = true;
@@ -280,6 +313,23 @@ fn fraction_nanos(number: &str) -> Option<i32> {
     }
     let missing = u32::try_from(9_usize.checked_sub(number.len())?).ok()?;
     digits(number.as_bytes())?.checked_mul(10_i32.checked_pow(missing)?)
+}
+
+/// Java's `zzz`: an abbreviation or an offset. `Some(None)` is an abbreviation that
+/// does not have one fixed meaning, such as IST.
+fn named_zone(text: &str) -> Option<Option<Offset>> {
+    // The American names are the ones RFC 2822 section 4.3 defines.
+    let hours = match text {
+        "UTC" | "GMT" | "Z" => 0,
+        "EDT" => -4,
+        "EST" | "CDT" => -5,
+        "CST" | "MDT" => -6,
+        "MST" | "PDT" => -7,
+        "PST" => -8,
+        _ if text.len() <= 5 && text.bytes().all(|b| b.is_ascii_alphabetic()) => return Some(None),
+        _ => return offset(text.strip_prefix("GMT").unwrap_or(text)).map(Some),
+    };
+    Some(Offset::from_hours(hours).ok())
 }
 
 /// `+05:30`, `-0800`

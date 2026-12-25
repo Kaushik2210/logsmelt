@@ -2,7 +2,7 @@
 mod common;
 use common::*;
 use logsmelt_core::{Format, Line, Options, Outcome, Reason, parse_line};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const HEAD: &str = "Dec 25 10:00:00 web1 sshd[1]: ";
 
@@ -56,7 +56,43 @@ fn every_prefix_of_a_line_is_handled() {
     }
 }
 
-/// Doubling hostile input must not take anywhere near four times as long.
+/// Eight times the input: linear work takes 8 times as long, quadratic 64 times.
+/// Other programs can slow down any single run, so both sizes take turns and the
+/// fastest run of each counts.
+fn is_linear(mut run: impl FnMut(usize) -> Duration) -> bool {
+    let (mut small, mut large) = (Duration::MAX, Duration::MAX);
+    (0..40).any(|round| {
+        small = small.min(run(4_000));
+        large = large.min(run(32_000));
+        round >= 4 && large < small * 30 + Duration::from_micros(500)
+    })
+}
+
+fn assert_linear(line: impl Fn(usize) -> String, options: &Options) {
+    let (small, large) = (line(4_000), line(32_000));
+    let run = |repeats| {
+        let decoded = Line::new(if repeats == 4_000 { small.as_bytes() } else { large.as_bytes() });
+        let begin = Instant::now();
+        std::hint::black_box(parse_line(&decoded, options));
+        begin.elapsed()
+    };
+    assert!(is_linear(run), "not linear: {}", small.chars().take(80).collect::<String>());
+}
+
+#[test]
+fn the_timing_check_notices_quadratic_work() {
+    let quadratic = |repeats: usize| {
+        let text = "a".repeat(repeats);
+        let begin = Instant::now();
+        // Reads the rest of the text again at every 64th byte.
+        for at in (0..repeats).step_by(64) {
+            std::hint::black_box(text[at..].bytes().filter(|b| *b == b'b').count());
+        }
+        begin.elapsed()
+    };
+    assert!(!is_linear(quadratic));
+}
+
 #[test]
 fn time_grows_linearly_with_line_length() {
     let shapes: [(&str, &str); 9] = [
@@ -71,20 +107,8 @@ fn time_grows_linearly_with_line_length() {
         ("message repeated 1 times: [ User ", " not allowed because "),
     ];
     for (start, unit) in shapes {
-        let measure = |repeats: usize| {
-            let line = format!("{HEAD}{start}{}", unit.repeat(repeats));
-            let decoded = Line::new(line.as_bytes());
-            (0..5)
-                .map(|_| {
-                    let begin = Instant::now();
-                    std::hint::black_box(parse_line(&decoded, &options()));
-                    begin.elapsed().as_secs_f64()
-                })
-                .fold(f64::MAX, f64::min)
-        };
-        let (small, large) = (measure(4_000), measure(32_000));
-        // 8 times the input: linear is 8, quadratic is 64.
-        assert!(large < small * 30.0 + 0.0005, "{start:?}: {small} s then {large} s");
+        let line = |repeats| format!("{HEAD}{start}{}", unit.repeat(repeats));
+        assert_linear(line, &options());
     }
 }
 
@@ -104,19 +128,8 @@ fn access_logs_take_linear_time() {
         (&format!("{begun}GET / HTTP/1.1\" 200 5 "), "\"\" "),
     ];
     for (start, unit) in shapes {
-        let measure = |repeats: usize| {
-            let line = format!("{start}{}\" 200 5", unit.repeat(repeats));
-            let decoded = Line::new(line.as_bytes());
-            (0..5)
-                .map(|_| {
-                    let begin = Instant::now();
-                    std::hint::black_box(parse_line(&decoded, &options()));
-                    begin.elapsed().as_secs_f64()
-                })
-                .fold(f64::MAX, f64::min)
-        };
-        let (small, large) = (measure(4_000), measure(32_000));
-        assert!(large < small * 30.0 + 0.0005, "{unit:?}: {small} s then {large} s");
+        let line = |repeats| format!("{start}{}\" 200 5", unit.repeat(repeats));
+        assert_linear(line, &options());
     }
 }
 
@@ -132,19 +145,8 @@ fn structured_data_takes_linear_time() {
         ("[a@1 x=\"1\"] ", "[a@1 "),
     ];
     for (start, unit) in shapes {
-        let measure = |repeats: usize| {
-            let line = format!("<34>1 - - - - - {start}{}", unit.repeat(repeats));
-            let decoded = Line::new(line.as_bytes());
-            (0..5)
-                .map(|_| {
-                    let begin = Instant::now();
-                    std::hint::black_box(parse_line(&decoded, &Options { max_fields: usize::MAX, ..options() }));
-                    begin.elapsed().as_secs_f64()
-                })
-                .fold(f64::MAX, f64::min)
-        };
-        let (small, large) = (measure(4_000), measure(32_000));
-        assert!(large < small * 30.0 + 0.0005, "{start:?} {unit:?}: {small} s then {large} s");
+        let line = |repeats| format!("<34>1 - - - - - {start}{}", unit.repeat(repeats));
+        assert_linear(line, &Options { max_fields: usize::MAX, ..options() });
     }
 }
 
@@ -170,4 +172,40 @@ fn names_from_the_log_are_escaped_in_json() {
     assert!(!json.chars().any(|c| c.is_control() || c == '\u{2028}'), "{json}");
     let value: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(value["unmapped"]["structured_data"]["a\u{1b}\\\u{2028}"]["\u{7}\\"], "v");
+}
+
+#[test]
+fn cef_takes_linear_time() {
+    let head = "CEF:0|a|b|1|2|n|3|";
+    let shapes = [
+        ("CEF:0|", "\\|"),
+        ("CEF:0|", "x"),
+        ("CEF:0|a|b|1|2|", "CEF:0|"),
+        ("Dec 25 10:00:00 h CEF:0|", "x:"),
+        (head, "a=1 "),
+        (head, "a="),
+        (head, " "),
+        (head, "="),
+        (head, "\\"),
+        (head, "ab"),
+        (&format!("{head}a="), "a b="),
+        (&format!("{head}rt="), "Dec 25 "),
+    ];
+    for (start, unit) in shapes {
+        let line = |repeats| format!("{start}{}", unit.repeat(repeats));
+        assert_linear(line, &Options { format: Some(Format::Cef), max_fields: usize::MAX, ..options() });
+    }
+}
+
+#[test]
+fn every_prefix_of_a_cef_line_is_handled() {
+    let line = "<134>Dec 25 10:00:00 h\u{e9} CEF:0|a\\|\u{e9}|b|1|2|n|3| src=1.1.1.1 dst=::1 dpt=1 \u{e9}=1 msg=\\n\u{e9}\\ rt=Dec 25 2026 10:00:00.5 GMT+01:00 act=\u{e9}".as_bytes();
+    for end in 0..=line.len() {
+        for start in [0, 22] {
+            for format in [None, Some(Format::Cef), Some(Format::Syslog3164)] {
+                let text = line.get(start..end).unwrap_or_default();
+                let _ = parse_line(&Line::new(text), &Options { format, ..options() });
+            }
+        }
+    }
 }

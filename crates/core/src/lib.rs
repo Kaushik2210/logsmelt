@@ -16,6 +16,7 @@
 )]
 
 mod authlog;
+mod cef;
 mod combined;
 mod error;
 mod event;
@@ -28,6 +29,9 @@ mod scan;
 mod sink;
 mod time;
 
+use time::Stamp;
+
+pub use cef::Cef;
 pub use combined::{Http, Url};
 pub use error::{ParseError, Reason};
 pub use event::{Class, Endpoint, Event, OCSF_VERSION, Status, User, Warnings};
@@ -45,10 +49,13 @@ pub enum Format {
     Syslog5424,
     /// Combined and Common Log Format of nginx and Apache httpd.
     Combined,
+    /// ArcSight Common Event Format, with or without a syslog header.
+    Cef,
 }
 
 impl Format {
-    pub const ALL: [Format; 4] = [Format::AuthLog, Format::Syslog3164, Format::Syslog5424, Format::Combined];
+    pub const ALL: [Format; 5] =
+        [Format::AuthLog, Format::Syslog3164, Format::Syslog5424, Format::Combined, Format::Cef];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -56,6 +63,7 @@ impl Format {
             Format::Syslog3164 => "syslog3164",
             Format::Syslog5424 => "syslog5424",
             Format::Combined => "combined",
+            Format::Cef => "cef",
         }
     }
 
@@ -105,6 +113,9 @@ pub enum Outcome<'a> {
 /// Returns the format only when the line's structure identifies it.
 pub fn detect(line: &Line<'_>) -> Option<Format> {
     let text = line.text();
+    if is_cef(text) {
+        return Some(Format::Cef);
+    }
     if let Some(header) = header::parse(text) {
         return if authlog::recognises(&header) {
             Some(Format::AuthLog)
@@ -118,6 +129,18 @@ pub fn detect(line: &Line<'_>) -> Option<Format> {
     combined::parse(text).is_ok_and(|access| access.is_clear()).then_some(Format::Combined)
 }
 
+/// A complete CEF event, alone or as the message of a syslog line.
+fn is_cef(text: &str) -> bool {
+    let complete = |message| cef::starts(message) && cef::parse(message, usize::MAX).is_ok();
+    // Most lines hold no CEF at all, and this is quick to see.
+    text.contains("CEF:")
+        && (complete(text)
+            || rfc5424::parse(text, usize::MAX).is_ok_and(|parsed| complete(parsed.header.message))
+            || header::parse(text)
+                .or_else(|| header::content_only(text))
+                .is_some_and(|header| complete(header.message)))
+}
+
 /// The header is enough: the structured data may be cut off (RFC 5424 section 6.1).
 fn is_rfc5424(text: &str) -> bool {
     rfc5424::parse(text, usize::MAX).is_ok()
@@ -129,6 +152,7 @@ pub fn has_structure(line: &Line<'_>, format: Format) -> bool {
         Format::AuthLog | Format::Syslog3164 => header::parse(line.text()).is_some(),
         Format::Syslog5424 => is_rfc5424(line.text()),
         Format::Combined => combined::parse(line.text()).is_ok(),
+        Format::Cef => is_cef(line.text()),
     }
 }
 
@@ -164,29 +188,29 @@ fn parse_as<'a>(format: Format, line: &'a Line<'a>, options: &Options) -> Result
         Format::AuthLog | Format::Syslog3164 => {
             let failure = match header::parse(text) {
                 None => header::failure(text),
-                Some(header) => match header.time(options) {
-                    None => Reason::BadTimestamp,
-                    Some(time) => return Ok(authlog::parse(line, &header, time)),
+                Some(header) => match read_message(line, &header, options) {
+                    Err(Reason::BadTimestamp) => Reason::BadTimestamp,
+                    result => return result,
                 },
             };
             if format == Format::Syslog3164
                 && let Some(header) = header::content_only(text)
                 && !is_rfc5424(text)
             {
-                return Ok(authlog::parse(line, &header, EventTime::missing(options)));
+                return read_message(line, &header, options);
             }
             Err(failure)
         }
         Format::Syslog5424 => {
             let message = rfc5424::parse(text, options.max_fields)?;
-            let time = message.header.time(options).ok_or(Reason::BadTimestamp)?;
-            let mut event = authlog::parse(line, &message.header, time);
+            let mut event = read_message(line, &message.header, options)?;
             // Section 7.1.1: 0 means the sender does not know its own zone.
-            event.time.inferred.timezone |= message.data.get("timeQuality", "tzKnown") == Some("0");
+            event.time.inferred.timezone |= message.data.get("timeQuality", "tzKnown") == Some("0")
+                && event.time.original == message.header.stamp.as_ref().map(Stamp::original);
             event.extra.extend(message.procid.map(|value| ("procid", value)));
             event.extra.extend(message.msgid.map(|value| ("msgid", value)));
             event.structured_data = message.data;
-            event.log_version = Some("1");
+            event.log_version = event.log_version.or(Some("1"));
             event.warnings.nonstandard_header = message.nonstandard;
             event.warnings.malformed_structured_data = message.malformed_data;
             Ok(event)
@@ -196,5 +220,33 @@ fn parse_as<'a>(format: Format, line: &'a Line<'a>, options: &Options) -> Result
             let time = access.time(options).ok_or(Reason::BadTimestamp)?;
             Ok(access.event(line, time))
         }
+        Format::Cef => {
+            if text.starts_with("CEF:") {
+                let header = header::Header { message: text, ..Default::default() };
+                return Ok(cef::parse(text, options.max_fields)?.event(line, &header, options));
+            }
+            let format = if is_rfc5424(text) { Format::Syslog5424 } else { Format::Syslog3164 };
+            let event = parse_as(format, line, options)?;
+            if event.cef.is_some() {
+                return Ok(event);
+            }
+            // Read it again to say what is wrong with it.
+            Err(cef::parse(event.message, options.max_fields).err().unwrap_or(Reason::MissingHeader))
+        }
     }
+}
+
+/// Hands the message of a syslog line to the parser that knows it.
+fn read_message<'a>(line: &'a Line<'a>, header: &header::Header<'a>, options: &Options) -> Result<Event<'a>, Reason> {
+    let is_cef = cef::starts(header.message);
+    if is_cef {
+        match cef::parse(header.message, options.max_fields) {
+            Err(Reason::TooManyFields) => return Err(Reason::TooManyFields),
+            Err(_) => {}
+            Ok(cef) => return Ok(cef.event(line, header, options)),
+        }
+    }
+    let mut event = authlog::parse(line, header, header.time(options).ok_or(Reason::BadTimestamp)?);
+    event.warnings.malformed_cef = is_cef;
+    Ok(event)
 }

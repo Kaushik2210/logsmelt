@@ -137,7 +137,7 @@ fn auto_detection_says_unknown_instead_of_guessing() {
     for line in [
         "2026-12-25T10:00:00Z web1 kernel: usb 1-1: new device",
         "203.0.113.9 - - [2026-12-25T10:00:00+00:00] \"GET / HTTP/1.1\" 200 5",
-        "CEF:0|a|b|1|2|sshd|3|",
+        "CEF:0|a|b|1|2|sshd|3",
         "sshd[1]: Failed password for root from 203.0.113.9 port 4711 ssh2",
         "hello",
     ] {
