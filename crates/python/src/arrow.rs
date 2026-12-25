@@ -1,0 +1,141 @@
+use arrow_array::builder::{Int32Builder, Int64Builder, StringBuilder, TimestampMillisecondBuilder};
+use arrow_array::{Array, ArrayIterator, ArrayRef, RecordBatch, StructArray, TimestampMillisecondArray};
+use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
+use logsmelt_core::{Event, OCSF_VERSION};
+use pyo3::exceptions::PyRuntimeError;
+use pyo3::prelude::*;
+use pyo3::types::PyCapsule;
+use pyo3_arrow::ffi::to_stream_pycapsule;
+use std::sync::Arc;
+
+/// Events as an Arrow stream. Pass it to pyarrow.table(...) or polars.DataFrame(...).
+#[pyclass(frozen, module = "logsmelt")]
+pub struct ArrowEvents {
+    schema: SchemaRef,
+    batches: Vec<RecordBatch>,
+}
+
+impl ArrowEvents {
+    pub fn new(parts: Vec<Columns>) -> PyResult<Self> {
+        let failed = |error: ArrowError| PyRuntimeError::new_err(error.to_string());
+        let schema = Columns::default().finish().map_err(failed)?.schema();
+        let batches = parts.into_iter().map(Columns::finish).collect::<Result<_, _>>().map_err(failed)?;
+        Ok(Self { schema, batches })
+    }
+}
+
+#[pymethods]
+impl ArrowEvents {
+    #[pyo3(signature = (requested_schema=None))]
+    fn __arrow_c_stream__<'py>(
+        &self,
+        py: Python<'py>,
+        requested_schema: Option<Bound<'py, PyCapsule>>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let field: FieldRef = Arc::new(Field::new_struct("", self.schema.fields().clone(), false));
+        let arrays: Vec<ArrayRef> =
+            self.batches.iter().map(|batch| Arc::new(StructArray::from(batch.clone())) as ArrayRef).collect();
+        let stream = Box::new(ArrayIterator::new(arrays.into_iter().map(Ok), field));
+        Ok(to_stream_pycapsule(py, stream, requested_schema)?)
+    }
+
+    fn __len__(&self) -> usize {
+        self.batches.iter().map(RecordBatch::num_rows).sum()
+    }
+}
+
+/// Epoch milliseconds, marked as UTC.
+struct TimeBuilder(TimestampMillisecondBuilder);
+
+impl Default for TimeBuilder {
+    fn default() -> Self {
+        let utc = DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()));
+        Self(TimestampMillisecondBuilder::new().with_data_type(utc))
+    }
+}
+
+impl TimeBuilder {
+    fn append_option(&mut self, value: Option<i64>) {
+        self.0.append_option(value);
+    }
+
+    fn finish(&mut self) -> TimestampMillisecondArray {
+        self.0.finish()
+    }
+}
+
+/// Declares each column once: its name, its builder and where its value comes from.
+macro_rules! columns {
+    ($line:ident, $event:ident; $($name:ident: $builder:ident = $value:expr;)*) => {
+        #[derive(Default)]
+        pub struct Columns {
+            $($name: $builder,)*
+        }
+
+        impl Columns {
+            pub fn push(&mut self, $line: u64, $event: &Event<'_>) {
+                $(self.$name.append_option($value);)*
+            }
+
+            fn finish(mut self) -> Result<RecordBatch, ArrowError> {
+                let arrays: Vec<(&str, ArrayRef)> = vec![$((stringify!($name), Arc::new(self.$name.finish())),)*];
+                // Every column may be null, so the schema never depends on the data.
+                let fields: Vec<Field> = arrays
+                    .iter()
+                    .map(|(name, array)| Field::new(*name, array.data_type().clone(), true))
+                    .collect();
+                let arrays = arrays.into_iter().map(|(_, array)| array).collect();
+                RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
+            }
+        }
+    };
+}
+
+columns! {
+    line, event;
+    line_number: Int64Builder = i64::try_from(line).ok();
+    time: TimeBuilder = Some(event.time.epoch_ms);
+    timezone_offset: Int32Builder = event.time.offset_minutes;
+    class_uid: Int32Builder = small(event.class.uid());
+    category_uid: Int32Builder = small(event.class.category_uid());
+    activity_id: Int32Builder = small(event.activity_id);
+    type_uid: Int64Builder = Some(event.type_uid());
+    severity_id: Int32Builder = small(event.severity_id);
+    status_id: Int32Builder = event.status.and_then(|status| small(status.id()));
+    status: StringBuilder = event.status.map(|status| status.name());
+    status_code: StringBuilder = event.status_code;
+    status_detail: StringBuilder = event.status_detail;
+    count: Int64Builder = event.count.map(i64::from);
+    message: StringBuilder = Some(event.message);
+    event_code: StringBuilder = Some(event.code);
+    product_name: StringBuilder = Some(event.product);
+    log_provider: StringBuilder = event.program;
+    log_facility: StringBuilder = event.facility_name();
+    original_time: StringBuilder = Some(event.time.original);
+    device_hostname: StringBuilder = event.host;
+    user_name: StringBuilder = event.user.name;
+    user_uid: StringBuilder = event.user.uid;
+    actor_user_name: StringBuilder = event.actor.name;
+    actor_user_uid: StringBuilder = event.actor.uid;
+    src_ip: StringBuilder = event.src.ip;
+    src_hostname: StringBuilder = event.src.hostname;
+    src_port: Int32Builder = event.src.port.map(i32::from);
+    dst_ip: StringBuilder = event.destination().ip;
+    dst_hostname: StringBuilder = event.destination().hostname;
+    dst_port: Int32Builder = event.destination().port.map(i32::from);
+    service_name: StringBuilder = event.service;
+    auth_protocol: StringBuilder = event.over_ssh.then_some("SSH");
+    ocsf_version: StringBuilder = Some(OCSF_VERSION);
+    raw_data: StringBuilder = Some(event.raw);
+    unmapped: StringBuilder = unmapped_json(event);
+}
+
+fn small(value: i64) -> Option<i32> {
+    i32::try_from(value).ok()
+}
+
+fn unmapped_json(event: &Event<'_>) -> Option<String> {
+    let mut out = Vec::new();
+    event.write_unmapped_json(&mut out);
+    String::from_utf8(out).ok()
+}

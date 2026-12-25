@@ -88,6 +88,15 @@ fn impossible_dates_are_errors() {
 }
 
 #[test]
+fn events_that_name_the_device_declare_the_host_profile() {
+    // OCSF 1.10.0: `device` is part of the optional "host" profile, and a producer
+    // lists the profiles it uses in metadata.profiles.
+    let e = event(&format!("Dec 25 10:00:00 web1 sshd[1]: {FAILED}"));
+    assert_eq!(e["device"]["hostname"], "web1");
+    assert_eq!(e["metadata"]["profiles"], serde_json::json!(["host"]));
+}
+
+#[test]
 fn priority_prefix_gives_facility_and_severity() {
     // RFC 3164 section 4.1.1: PRI = facility * 8 + severity. 38 = auth(4), info(6).
     let e = event(&format!("<38>Dec 25 10:00:00 web1 sshd[1]: {FAILED}"));

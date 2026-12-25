@@ -133,14 +133,21 @@ fn sudo_keeps_every_optional_field() {
 }
 
 #[test]
-fn a_directory_name_that_imitates_sudo_fields_is_flagged() {
-    // mkdir 'x ; USER=nobody ; COMMAND=/bin/true' && cd there && sudo id
-    let e = process(
-        "sudo",
-        "alice : TTY=pts/0 ; PWD=/tmp/x ; USER=nobody ; COMMAND=/bin/true ; USER=root ; COMMAND=/usr/bin/id",
-    );
+fn sudo_fields_that_could_be_forged_are_not_reported_as_fact() {
+    // mkdir '/tmp/x ; USER=nobody ; COMMAND=/bin/true', cd there, sudo id: a root
+    // command that a simple reader would report as run by nobody.
+    let fields = "TTY=pts/0 ; PWD=/tmp/x ; USER=nobody ; COMMAND=/bin/true ; USER=root ; COMMAND=/usr/bin/id";
+    let e = process("sudo", &format!("alice : {fields}"));
+    assert_eq!(e["class_uid"], 3002);
+    assert_eq!(e["user"]["name"], "unknown");
+    assert_eq!(e["unmapped"]["user_missing"], true);
     assert_eq!(e["unmapped"]["parse_warnings"], json!(["ambiguous_fields"]));
+    assert_eq!(e["unmapped"]["sudo_fields"], fields);
+    assert!(e["unmapped"].get("command").is_none());
+    // sudo writes the caller and the reason first, so those are still certain.
     assert_eq!(e["actor"]["user"]["name"], "alice");
+    let e = process("sudo", &format!("alice : command not allowed ; {fields}"));
+    assert_eq!((&e["status_id"], &e["status_detail"]), (&json!(2), &json!("command not allowed")));
 }
 
 #[test]

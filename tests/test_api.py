@@ -1,0 +1,186 @@
+"""The public Python API: parse, parse_file and their result objects."""
+
+import gzip
+import json
+import os
+from datetime import UTC, datetime
+
+import logsmelt as ls
+import polars as pl
+import pyarrow as pa
+import pytest
+
+GOOD = "2026-12-25T10:00:00Z web1 sshd[7]: Failed password for root from 203.0.113.9 port 4711 ssh2"
+OTHER = "2026-12-25T10:00:01Z web1 systemd-logind[8]: New session 3 of user alice."
+
+
+@pytest.fixture
+def log(tmp_path):
+    def write(content, name="auth.log", modified=None):
+        path = tmp_path / name
+        path.write_bytes(content if isinstance(content, bytes) else content.encode())
+        if modified:
+            stamp = modified.timestamp()
+            os.utime(path, (stamp, stamp))
+        return path
+
+    return write
+
+
+def all_dicts(path, **options):
+    return [event for batch in ls.parse_file(path, **options) for event in batch.to_dicts()]
+
+
+def test_parse_returns_an_ocsf_event():
+    event = ls.parse(GOOD)
+    assert event.ok
+    assert event.format == "authlog"
+    assert event.error is None
+    data = event.to_dict()
+    assert data["class_uid"] == 3002
+    assert data["src_endpoint"] == {"ip": "203.0.113.9", "port": 4711}
+    assert data["is_remote"] is True
+    assert json.loads(event.to_json()) == data
+
+
+def test_bytes_and_text_give_the_same_event():
+    assert ls.parse(GOOD.encode()).to_dict() == ls.parse(GOOD).to_dict()
+
+
+def test_a_bad_line_is_an_error_value_not_an_exception():
+    event = ls.parse("hello")
+    assert not event.ok
+    assert event.format == "unknown"
+    assert event.error.reason == "unknown_format"
+    assert event.error.line_number is None
+    assert event.error.raw == b"hello"
+    assert event.to_dict() is None
+    assert event.to_json() is None
+
+
+def test_text_that_cannot_be_encoded_still_parses():
+    line = GOOD.replace("root", "\udcff")  # what open(..., errors="surrogateescape") gives for byte FF
+    data = ls.parse(line).to_dict()
+    assert "raw_data_base64" in data["unmapped"]
+    assert ls.parse("\ud800").error.reason == "unknown_format"
+
+
+def test_misuse_raises():
+    with pytest.raises(ValueError, match="nope"):
+        ls.parse(GOOD, format="nope")
+    with pytest.raises(ValueError, match="Mars"):
+        ls.parse(GOOD, tz="Mars/Olympus")
+    with pytest.raises(TypeError):
+        ls.parse(42)
+    with pytest.raises(FileNotFoundError, match=r"missing\.log"):
+        ls.parse_file("missing.log")
+    with pytest.raises(ValueError, match="threads"):
+        ls.parse_file(__file__, threads=0)
+
+
+def test_line_limit_applies_to_single_lines_too():
+    event = ls.parse(GOOD, limits=ls.Limits(max_line_bytes=20))
+    assert event.error.reason == "line_too_long"
+    assert event.error.raw == GOOD.encode()[:20]
+
+
+def test_limits_have_the_documented_defaults():
+    limits = ls.Limits()
+    assert limits.max_line_bytes == 64 * 1024
+    assert limits.max_decompressed_bytes == 8 * 1024**3
+
+
+def test_file_with_good_bad_and_blank_lines(log):
+    path = log(f"{GOOD}\n\nnot a log line\n{OTHER}\n")
+    (batch,) = ls.parse_file(path)
+    assert batch.format == "authlog"
+    assert (batch.first_line, batch.line_count, batch.blank_lines) == (1, 3, 1)
+    assert [event["class_uid"] for event in batch.to_dicts()] == [3002, 0]
+    (error,) = batch.errors
+    assert (error.line_number, error.reason, error.raw) == (3, "missing_header", b"not a log line")
+    assert error.message
+    assert "missing_header" in repr(error)
+
+
+def test_every_output_agrees(log):
+    (batch,) = ls.parse_file(log(f"{GOOD}\nbad\n{OTHER}\n" * 700))
+    dicts = batch.to_dicts()
+    assert [json.loads(line) for line in batch.to_jsonl().splitlines()] == dicts
+    assert batch.to_jsonl().endswith(b"\n")
+    frame = pl.from_arrow(pa.table(batch.to_arrow()))
+    assert len(dicts) == len(frame) == 1400
+    assert len(batch.errors) == 700
+    for row, event in zip(frame.iter_rows(named=True), dicts, strict=True):
+        assert row["class_uid"] == event["class_uid"]
+        assert row["time"] == datetime.fromtimestamp(event["time"] / 1000, UTC)
+        assert row["raw_data"] == event["raw_data"]
+        assert row["message"] == event["message"]
+        assert row["user_name"] == event.get("user", {}).get("name")
+        assert row["src_ip"] == event.get("src_endpoint", {}).get("ip")
+        assert row["src_port"] == event.get("src_endpoint", {}).get("port")
+        assert json.loads(row["unmapped"]) == event["unmapped"]
+    assert frame["line_number"].to_list()[:4] == [1, 3, 4, 6]
+
+
+def test_arrow_goes_straight_into_polars(log):
+    (batch,) = ls.parse_file(log(GOOD))
+    frame = pl.DataFrame(batch.to_arrow())
+    assert frame["src_ip"].to_list() == ["203.0.113.9"]
+
+
+def test_arrow_columns_do_not_depend_on_the_content(log):
+    (first,) = ls.parse_file(log(GOOD))
+    (second,) = ls.parse_file(log("junk", name="b"), format="authlog")
+    assert pa.table(first.to_arrow()).schema == pa.table(second.to_arrow()).schema
+    assert pa.table(second.to_arrow()).num_rows == 0
+
+
+def test_line_numbers_continue_across_batches(log):
+    path = log(f"{GOOD}\n" * 20_000 + "bad\n")
+    batches = list(ls.parse_file(path))
+    assert len(batches) > 1
+    assert batches[1].first_line == batches[0].line_count + 1
+    assert [e.line_number for b in batches for e in b.errors] == [20_001]
+
+
+def test_threads_do_not_change_the_result(log):
+    path = log("".join(GOOD.replace("4711", str(n)) + "\n" for n in range(1, 20_000)))
+    outputs = {n: b"".join(b.to_jsonl() for b in ls.parse_file(path, threads=n)) for n in (None, 1, 3)}
+    assert outputs[None] == outputs[1] == outputs[3]
+    assert [json.loads(line)["src_endpoint"]["port"] for line in outputs[1].splitlines()] == list(range(1, 20_000))
+
+
+def test_gzip_and_its_limit(log):
+    path = log(gzip.compress(f"{GOOD}\n".encode() * 100), name="auth.log.1")
+    assert len(all_dicts(path)) == 100
+    (batch,) = ls.parse_file(path, limits=ls.Limits(max_decompressed_bytes=(len(GOOD) + 1) * 3 + 5))
+    assert len(batch.to_dicts()) == 3
+    assert [(e.reason, e.line_number) for e in batch.errors] == [("decompressed_too_large", 4)]
+
+
+def test_missing_year_comes_from_the_file_date(log):
+    path = log(GOOD.replace("2026-12-25T10:00:00Z", "Mar  4 10:00:00"), modified=datetime(2019, 6, 1, tzinfo=UTC))
+    (event,) = all_dicts(path)
+    assert event["time"] == datetime(2019, 3, 4, 10, tzinfo=UTC).timestamp() * 1000
+    assert event["unmapped"]["time_inferred"] == ["year", "timezone"]
+    (event,) = all_dicts(path, year=2018, tz="+05:30")
+    assert event["time"] == datetime(2018, 3, 4, 4, 30, tzinfo=UTC).timestamp() * 1000
+    assert "time_inferred" not in event["unmapped"]
+
+
+def test_an_unrecognised_file_stays_unknown(log):
+    (batch,) = ls.parse_file(log(f"{OTHER}\n" * 3))
+    assert batch.format == "unknown"
+    assert {e.reason for e in batch.errors} == {"unknown_format"}
+    # Saying what the file is turns the same lines into base events.
+    assert len(all_dicts(log(f"{OTHER}\n" * 3), format="authlog")) == 3
+
+
+def test_an_empty_file_has_no_batches(log):
+    assert list(ls.parse_file(log(b""))) == []
+
+
+def test_versions():
+    assert ls.OCSF_VERSION == "1.10.0"
+    assert ls.FORMATS == ("authlog",)
+    assert ls.__version__

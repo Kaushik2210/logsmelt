@@ -255,6 +255,10 @@ impl<'a> Event<'a> {
     fn write_metadata<S: Sink>(&self, sink: &mut S) -> Result<(), S::Error> {
         sink.begin("metadata")?;
         sink.text("version", OCSF_VERSION)?;
+        if self.host.is_some() || self.actor != User::default() {
+            // The profile that `device`, and `actor` on SSH events, belong to.
+            sink.list("profiles", &mut ["host"].into_iter())?;
+        }
         sink.begin("product")?;
         sink.text("name", self.product)?;
         sink.end()?;
