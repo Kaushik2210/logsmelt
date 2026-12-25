@@ -1,7 +1,6 @@
 # Design: security logs to OCSF, Rust core, Python API
 
-Status: **waiting for approval**. No library code exists yet.
-Researched 2026-12-25. Working name `logforge` (taken on PyPI, see section 3).
+Status: phases 1 (auth.log) and 2 (syslog) are built. Sections 1 to 6 are the plan from before phase 1, researched 2026-12-25.
 
 ## 1. Summary
 
@@ -183,11 +182,38 @@ Message shapes come from the source of [OpenSSH](https://github.com/openssh/open
 - **Severity is 0 (Unknown)** when the line has no priority prefix. We do not score failures ourselves.
 - **One line makes one event.** sshd writes both `Invalid user` and `Failed password for invalid user` for one attempt. Each event gets a `metadata.event_code` so users can avoid double counting.
 
+### Phase 2: syslog RFC 3164 and RFC 5424
+
+Both give a Base Event (0), unless the program is sshd, sudo, su or a PAM user: those messages go to the Phase 1 parser and get the same classes as in auth.log.
+
+| Field | Goes to |
+|---|---|
+| Priority | `severity_id`, `metadata.log_facility`, `metadata.log_facility_id` |
+| Timestamp | `time`, `timezone_offset`, `metadata.original_time` |
+| HOSTNAME | `device.hostname`, or `device.ip` if it is an address |
+| APP-NAME or TAG | `metadata.log_provider` |
+| VERSION | `metadata.log_version` |
+| PROCID | `unmapped.pid` if it is a number, else `unmapped.procid` |
+| MSGID | `unmapped.msgid` |
+| Structured data | `unmapped.structured_data`, as `{"id": {"name": "value"}}`; a repeated name becomes a list |
+| MSG | `message`, without the byte order mark |
+
+- **Structured data stays unmapped**, including the registered `origin` and `meta` elements. The sender chooses all of it, so an `origin ip` must not look like a source address we checked. One exception: `timeQuality tzKnown="0"` marks the time zone as inferred.
+- **A line may have no time.** RFC 5424 lets a sender write `-`, and RFC 3164 section 4.3.2 tells relays what to do with a priority and nothing else: use the current time and treat the rest as content. We do the same with the reference time (the file's modified time), and `time_inferred` lists `time`.
+- **Small rule breaks are read and flagged** as `nonstandard_header` when the meaning is clear: more than six decimals, over-long names, a repeated SD-ID, an unescaped `]`.
+- **Broken structured data stays in the message** and is flagged as `malformed_structured_data`. Syslog may cut a message off anywhere (RFC 5424 section 6.1), so an error would lose good lines.
+- **An unknown version is an error**, because RFC 5424 section 6.2.2 allows a new version to change the header.
+
+**Detection:**
+
+- RFC 5424 needs its complete header: priority, version 1, a valid time or `-`, and four more fields. The structured data may be broken, since truncation is common.
+- RFC 3164 needs a priority, a time and a host. Without a priority, the time must be the traditional kind and a `tag:` must follow. `2026-12-25T10:00:00Z INFO server: started` looks like syslog, but is how many applications log, so it stays `unknown`. Pass `format="syslog3164"` for such files if they really are syslog.
+- A file gets the format that most of its first 1,000 lines show. A later line that does not fit is checked for the other formats before it counts as an error, since collectors often mix both kinds. This applies only to `auto`; a named format is never swapped for another.
+
 ### Later formats (confirmed again at the start of each phase)
 
 | Format | Default class | Notes |
 |---|---|---|
-| Syslog 3164 / 5424 | Base Event 0 | sshd, PAM and sudo messages go to the Phase 1 parser |
 | nginx / Apache | HTTP Activity 4002 | Activity from the HTTP method; status 400 and above is Failure |
 | CEF, LEEF | **Open question** | See below |
 | CloudTrail | API Activity 6003 | `ConsoleLogin` to 3002, user changes to 3007, group changes to 3006 |
@@ -218,7 +244,7 @@ Phase 1 found two more ways in. A directory name containing ` ; USER=nobody ; CO
 | Line length | 64 KiB | RFC 5424 says receivers should accept at least 2,048 bytes |
 | CloudTrail record (Phase 6) | 1 MiB | AWS limits events to 256 KB from version 1.05 |
 | Nesting depth (with the first nested format) | 32 | My judgement |
-| Fields per event (with the first key-value format) | 1,024 | My judgement |
+| Fields per event | 1,024 | My judgement. Counts structured data parameters, and elements without any |
 | Decompressed size | 8 GiB | My judgement; memory stays bounded anyway |
 
 ## 9. Testing and benchmarks
@@ -233,7 +259,7 @@ Phase 1 found two more ways in. A directory name containing ` ; USER=nobody ; CO
 
 | Risk | Response |
 |---|---|
-| Tenzir ships a small, embeddable, cross-platform library | Check again at the start of each phase. This is the biggest risk |
+| Tenzir ships a small, embeddable, cross-platform library | Check again at the start of each phase. This is the biggest risk. Phase 2 check: not yet, 7.0.0 is still 133 to 178 MB with no Windows build |
 | Nobody needs it | Show Phase 1 to a few SOC analysts before building Phase 2 |
 | Dict output is not much faster than Python | Measure it in Phase 1; recommend JSON lines or Arrow in the docs |
 | OCSF changes often | One pinned version, upgraded on purpose with a golden file diff |
@@ -244,18 +270,20 @@ Phase 1 found two more ways in. A directory name containing ` ; USER=nobody ; CO
 
 **Phase 1 result:** passed. JSON lines on one thread ran at 23 and 34 times slogparse's speed in two runs, and all golden events validate with no errors or warnings.
 
-## 11. Decisions needed
+**Phase 2 result:** the same test passes for both syslog formats, at 30 and 31 times. auth.log measured 18 times on the same day.
+
+## 11. Decisions made
+
+All three were approved as recommended: go ahead, `logsmelt`, infer and flag. The questions as they were asked:
 
 1. **Go ahead**, given that Tenzir already covers sshd for Linux and Mac pipeline users? I recommend yes.
 2. **Name:** `logsmelt`?
 3. **Missing year and time zone:** infer and flag as in section 6, or return an error unless the caller supplies them? I recommend infer and flag.
 
-Approving Phase 1 also means installing maturin, nightly Rust, cargo-fuzz, cargo-audit, cargo-deny and the ocsf-toolkit v0.9.0 binary from its GitHub releases.
-
 ## 12. Main sources
 
 - OCSF: [schema 1.10.0](https://schema.ocsf.io/1.10.0/), [changelog](https://github.com/ocsf/ocsf-schema/blob/main/CHANGELOG.md), [server routes](https://github.com/ocsf/ocsf-server/blob/main/lib/schema_web/router.ex)
-- Syslog: [RFC 3164](https://www.rfc-editor.org/rfc/rfc3164.txt), [RFC 5424](https://www.rfc-editor.org/rfc/rfc5424.txt), [Debian 12 rsyslog timestamp change](https://www.debian.org/releases/bookworm/amd64/release-notes/ch-information.en.html)
+- Syslog: [RFC 3164](https://www.rfc-editor.org/rfc/rfc3164.txt), [RFC 5424](https://www.rfc-editor.org/rfc/rfc5424.txt), [RFC 6587](https://www.rfc-editor.org/rfc/rfc6587.txt), [Debian 12 rsyslog timestamp change](https://www.debian.org/releases/bookworm/amd64/release-notes/ch-information.en.html)
 - Web logs: [Apache mod_log_config](https://httpd.apache.org/docs/2.4/mod/mod_log_config.html), [nginx log module](https://nginx.org/en/docs/http/ngx_http_log_module.html)
 - [CEF version 27](https://www.microfocus.com/documentation/arcsight/arcsight-smartconnectors-24.1/pdfdoc/cef-implementation-standard/cef-implementation-standard.pdf) (January 2024)
 - CloudTrail: [record contents](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-event-reference-record-contents.html), [limits](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/WhatIsCloudTrail-Limits.html)
