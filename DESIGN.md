@@ -176,7 +176,8 @@ Message shapes come from the source of [OpenSSH](https://github.com/openssh/open
 | Anything else with a valid header | Base Event 0 | Unknown (0) | not set |
 
 - **Checked:** one synthetic event for each of these passed the official 1.10.0 validator with 0 errors: failed logon, sudo, logoff, SSH close, Base Event and HTTP.
-- **`su`** is covered only through its PAM session lines for now. I have not read its own message formats yet.
+- **`su`** and `runuser` from util-linux are parsed. `su` from the shadow package is covered only through its PAM lines.
+- **`metadata.profiles` lists `host`** whenever an event has a `device`, because OCSF puts that field in the optional host profile. The validator warned about this in Phase 1.
 - **sudo is not Process Activity (1007).** That class needs a process ID or UID for the command, and sudo's log line does not give one. The validator rejects the event without one, and we would have to invent it. The command goes in `unmapped`.
 - **SSH has no protocol number in OCSF.** We use 99 (Other) with the text `SSH`.
 - **Severity is 0 (Unknown)** when the line has no priority prefix. We do not score failures ourselves.
@@ -208,14 +209,16 @@ Message shapes come from the source of [OpenSSH](https://github.com/openssh/open
 
 **Forged fields.** An attacker chooses the SSH username, and it can contain spaces. A username of `x from 10.0.0.1 port 22 ssh2` could make a simple parser report the wrong source IP. We will read the address from the end of the message, where sshd writes it, and flag the event if more than one reading is possible. This gets its own tests and fuzz target.
 
+Phase 1 found two more ways in. A directory name containing ` ; USER=nobody ; COMMAND=/bin/true` adds fields to sudo's line, so the target user is then reported as `unknown`. A client that changes its user name mid-login is quoted in full in sshd's `Disconnecting` line, so an address there is dropped if there are two candidates.
+
 **Default limits** (all configurable; going over one gives a structured error):
 
 | Limit | Default | Reason |
 |---|---|---|
 | Line length | 64 KiB | RFC 5424 says receivers should accept at least 2,048 bytes |
-| CloudTrail record | 1 MiB | AWS limits events to 256 KB from version 1.05 |
-| Nesting depth | 32 | My judgement |
-| Fields per event | 1,024 | My judgement |
+| CloudTrail record (Phase 6) | 1 MiB | AWS limits events to 256 KB from version 1.05 |
+| Nesting depth (with the first nested format) | 32 | My judgement |
+| Fields per event (with the first key-value format) | 1,024 | My judgement |
 | Decompressed size | 8 GiB | My judgement; memory stays bounded anyway |
 
 ## 9. Testing and benchmarks
@@ -238,6 +241,8 @@ Message shapes come from the source of [OpenSSH](https://github.com/openssh/open
 | LEEF spec could not be read | IBM's site refused automated access (403). We need a copy before Phase 5 |
 
 **Stop rule.** After Phase 1, stop or rethink if single-thread JSON lines output is less than **10 times** slogparse's OCSF speed on the same lines, or if any golden event fails schema validation. The 10x figure is my proposal.
+
+**Phase 1 result:** passed. JSON lines on one thread ran at 23 and 34 times slogparse's speed in two runs, and all golden events validate with no errors or warnings.
 
 ## 11. Decisions needed
 
