@@ -1,0 +1,3 @@
+{"line_number": 14, "reason": "bad_timestamp", "message": "the timestamp is not a real date and time", "raw": "Dec 32 10:00:00 web1 kernel: no such day"}
+{"line_number": 15, "reason": "missing_header", "message": "the line does not start with the header that this format requires", "raw": "<34>1 2026-12-25T10:00:00Z web1 app - - - the newer format"}
+{"line_number": 16, "reason": "missing_header", "message": "the line does not start with the header that this format requires", "raw": "<192>Dec 25 10:00:00 web1 app: priority too high"}

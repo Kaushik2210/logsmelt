@@ -1,2 +1,2 @@
-{"line_number": 19, "reason": "missing_header", "message": "expected a timestamp and a host at the start of the line", "raw": "not a syslog line"}
+{"line_number": 19, "reason": "missing_header", "message": "the line does not start with the header that this format requires", "raw": "not a syslog line"}
 {"line_number": 20, "reason": "bad_timestamp", "message": "the timestamp is not a real date and time", "raw": "Dec 32 10:00:00 web1 sshd[1]: bad date"}
