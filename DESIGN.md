@@ -1,0 +1,257 @@
+# Design: security logs to OCSF, Rust core, Python API
+
+Status: **waiting for approval**. No library code exists yet.
+Researched 2026-12-25. Working name `logforge` (taken on PyPI, see section 3).
+
+## 1. Summary
+
+- **Part of this already exists.** Tenzir turns sshd logs into OCSF today, and covers more sshd messages than our Phase 1 will. If you can run a pipeline engine on Linux or an Apple Silicon Mac, use it.
+- **The gap that is left is narrow.** I found no tool that is a normal `pip install` library, works on Windows, runs inside your Python process, produces schema-valid OCSF, and reports every bad line. The two Python tools closest to this produce invalid OCSF or silently drop common lines.
+- **Demand is unproven.** Those two Python tools have 0 GitHub stars each. That could mean poor tools or little interest.
+- **Recommendation: go ahead**, with OCSF 1.10.0 pinned, a new name, and a stop rule after Phase 1 (section 10).
+
+## 2. What exists today
+
+Method labels: **[run]** I ran it here. **[src]** I read the source. **[doc]** the project's own claim, not checked.
+
+### The two tools you named
+
+| | slogparse | logparse-rs |
+|---|---|---|
+| Repo | [cwccie/slogparse](https://github.com/cwccie/slogparse) | [rmarnold/logparse_rs](https://github.com/rmarnold/logparse_rs) |
+| Language | Pure Python | Rust + PyO3 |
+| Formats | CEF, LEEF, syslog 3164 and 5424, Windows Event XML | CSV-style logs described by a JSON schema you supply (Palo Alto example) |
+| Output | dict, JSON, YAML; optional OCSF 1.1.0 | dict, NDJSON. **No OCSF** |
+| Install | README says `pip install slogparse`, but it is not on PyPI | README links PyPI, but it is not there either |
+| Maintenance | 1 commit, 2026-02-22 | 26 commits, last push 2026-03-02 |
+
+There is a second `logparse-rs` ([MuhammadAbdullah80](https://github.com/MuhammadAbdullah80/logparse-rs)). It is a command-line access log summariser with no Python API or OCSF, so I assumed you meant the first one.
+
+**logparse-rs is not a competitor.** It solves a different problem.
+
+**slogparse has serious defects:**
+
+- **Invalid OCSF [run].** The official 1.10.0 validator reports 4 errors for an sshd syslog line and 9 for a CEF line. For example, `time` is a text string where OCSF requires an integer. It targets 1.1.0, so some errors may come from the version difference.
+- **Real `auth.log` files fail [run].** It needs the `<38>` priority prefix, which files on disk normally lack. Without it, detection returns `unknown`.
+- **sshd is not interpreted [src].** The user and source IP stay inside the message text.
+- **One line can hang it [run].** Its CEF extension regex takes 0.48 s on 5,000 characters, 2.1 s on 10,000 and 9.0 s on 20,000. That is quadratic, so an attacker who controls a log field can stall the parser.
+
+### Closer competitors I found
+
+| Tool | What it covers | Why it does not close the gap |
+|---|---|---|
+| [Tenzir](https://github.com/tenzir/tenzir) 7.0.0, 774 stars, active | CEF, LEEF and syslog readers [src]. Its [library](https://github.com/tenzir/library) has an OpenSSH-to-OCSF package with hostile-input tests [src] | Pipeline engine with its own language. The wheel is 133 to 178 MB, for Linux and Apple Silicon only. Prebuilt packages include proprietary parts. Its Python README says "highly experimental". The library has no nginx, Apache or CloudTrail package |
+| [ocsf-mapper](https://github.com/SauNu84/ocsf-parse) 0.4.4, 0 stars, last push 2026-06-04 | On PyPI. 43 mappings, including sshd, nginx, Apache, CEF, LEEF and CloudTrail | Pure Python, and drops lines silently (below) |
+| [Vector VRL](https://github.com/vectordotdev/vrl), very active | Rust parsers for syslog, CEF, nginx, Apache and Linux auth | No built-in OCSF mapping. The Python binding, [pyvrl](https://github.com/crowdalert/pyvrl), has had no release since May 2024 |
+| [nano](https://github.com/nano-rs/nano), 152 stars, active | Full SIEM using OCSF 1.10.0 | A server under AGPL-3.0, not a library |
+| [goliath-normalize](https://github.com/arelove/goliath-siem), [limpid](https://github.com/naoto256/limpid), [ulpf](https://github.com/techlogist1/ulpf) | Rust normalizers with OCSF output | A Rust crate, a daemon and a binary. I found no Python API |
+| [logs-to-ocsf](https://pypi.org/project/logs-to-ocsf/) 0.0.7 | Linux `secure`, `cron` and `messages` files | Last release 2022; its GitHub repo now returns 404 |
+
+**ocsf-mapper is the closest match to your spec, so I tested its sshd pattern [run]:**
+
+| Line shape | Result |
+|---|---|
+| `Failed password for root from ...` | matches |
+| `Failed password for invalid user admin from ...` | **dropped** |
+| `Invalid user admin from ...` | **dropped** |
+| Process name `sshd-session` (newer OpenSSH) | **dropped** |
+| ISO timestamp (Debian 12 rsyslog default) | **dropped** |
+| `Accepted keyboard-interactive/pam for ...` | **dropped** |
+
+- It matches 89 of the 100 lines in its own sshd sample file. Lines that do not match return `None`, and the streaming function skips them with no error [src].
+- It also labels SSH as `auth_protocol_id: 7`, which means PAP in OCSF 1.10.0.
+
+### Speed
+
+| Tool | Result | Source |
+|---|---|---|
+| slogparse, dict output | 54,185 lines/s | [run] |
+| slogparse, OCSF output | 7,796 lines/s | [run] |
+| ocsf-mapper, sshd | 5,617 events/s | [doc], different machine |
+| ocsf-mapper, CloudTrail | 6,084 events/s | [doc], different machine |
+
+My runs: 20,000 synthetic RFC 3164 sshd lines, best of 3, one thread, Python 3.13, i7-1360P laptop on Windows 11. This is a first look, not the Phase 1 benchmark, and I did not measure memory. I did not benchmark Tenzir, VRL or logparse-rs.
+
+## 3. Name
+
+`logforge` is **not free**. [PyPI](https://pypi.org/project/logforge/) has a log *generator* with that name, and GitHub has an unrelated [log-forge/logforge](https://github.com/log-forge/logforge) with 303 stars. The crates.io name is free.
+
+**Recommendation: `logsmelt`** (raw ore in, usable metal out). It returned 404 on PyPI and crates.io, and a GitHub repository search found nothing. `ocsfast` passed the same checks. I did not do a trademark search, and a name is only secured by publishing.
+
+## 4. OCSF version: pin 1.10.0
+
+- 1.10.0 is the latest stable release (2026-11-20, tag `1.10`, commit `2d209039d9c476ab76e83fb58b6f99374d40a994`). The main branch is already `1.11.0-dev`, which we do not use.
+- Pinning matters: `account_change` (3001) was deprecated in 1.9.0 in favour of `user_management` (3007).
+- Trade-off: some consumers may still expect an older version. I did not check which versions Amazon Security Lake or the SIEM vendors accept. Every event carries `metadata.version`, so the version is always visible.
+
+**Validating the golden files:**
+
+1. Keep a copy of the compiled 1.10.0 schema in the repo as a test fixture (4.8 MB, from `/1.10.0/export/v2/schema`). The older `/export/schema` endpoint refuses to export 1.10.0.
+2. Validate offline in CI with [ocsf-toolkit](https://github.com/ocsf/ocsf-toolkit), OCSF's own validator (Apache-2.0, builds for all three systems). It is pre-1.0 and I have not tried it yet. If it does not work out, we write a small checker against the same schema.
+3. Cross-check with the official web validator by hand, using synthetic events only. It accepted a hand-written sshd event with 0 errors, and correctly rejected one with a text `time`.
+
+## 5. Architecture
+
+```
+crates/core     Pure Rust: limits, line framing, detection, parsers, OCSF mapping
+crates/python   Thin PyO3 layer: dicts, JSON lines, Arrow
+python/         Package, type stubs, CLI entry point
+fuzz/           One cargo-fuzz target per parser, plus detection and gzip
+tests/          Golden files, spec tests, hypothesis tests, schema fixture
+```
+
+File flow:
+
+```
+file -> gzip (size limit) -> framing (line limit) -> batches of raw records
+     -> rayon: detect -> parse -> map -> batch of events + errors -> output
+```
+
+- **Framing is separate from parsing.** CloudTrail files hold one JSON object with a `Records` array, often on a single line. A purely line-based design would break in Phase 6.
+- **Parsers borrow from the input** (`&[u8]`) and copy only to unescape a value or build output.
+- **Bounded memory:** a fixed number of batches in flight, and output in input order.
+- **The GIL is released** while parsing (`Python::detach` in current PyO3). It is needed again to build dicts, so **dict output will be the slowest path**. JSON lines and Arrow avoid most of that cost.
+- **No memory-mapped files**, because that needs `unsafe`. We use buffered reads.
+
+**Dependencies** (current versions checked today): pyo3 0.30.1, pyo3-arrow 0.21.0 and arrow-array 60.2.0 (their version requirements agree), rayon 1.12.0, memchr 2.8.4, jiff 1.1.1, serde_json 1.0.157, flate2 1.1.11, maturin 1.17.0.
+
+**Python 3.11 and newer**, since current polars and pyarrow both need 3.11. One `abi3` wheel per platform covers all of those versions. PyO3's guide says `abi3` does not work with free-threaded Python, so those wheels would come later.
+
+## 6. API
+
+```python
+import logsmelt as ls
+
+ev = ls.parse(line, format="auto")      # never raises because of log content
+ev.ok            # False if the line could not be parsed
+ev.format        # "authlog", ... or "unknown"
+ev.error         # None, or ParseError(line_number, reason, message, raw)
+ev.to_dict()     # the OCSF event
+ev.to_json()
+
+for batch in ls.parse_file("auth.log.gz", format="auto", limits=ls.Limits()):
+    batch.errors       # list of ParseError
+    batch.to_dicts()
+    batch.to_jsonl()   # bytes
+    batch.to_arrow()   # read by polars and pyarrow
+```
+
+```
+logsmelt parse auth.log --format auto --out events.jsonl --errors errors.jsonl
+```
+
+- **Bad input returns an error; misuse raises one.** A missing file or an unknown format name raises a normal Python exception.
+- **Three outcomes per line**, so nothing disappears:
+  1. Message understood: a specific OCSF class.
+  2. Valid syslog, unknown message: an OCSF Base Event with the full message.
+  3. Not parseable: a `ParseError` with line number, reason code and raw line.
+- **Nothing is lost.** The original goes in `raw_data`, and fields without an OCSF home go in `unmapped`.
+- **The CLI always prints counts** of events, base events and errors. Without `--errors`, it says how many lines failed.
+- **Arrow uses one fixed set of columns** for every batch. `unmapped` is a JSON text column, because its keys differ per line.
+
+**Auto-detection** checks each line's structure and returns `unknown` if no format, or more than one, fits.
+
+**Missing year and time zone.** Traditional syslog timestamps have neither, but OCSF requires an exact time. Proposed rule:
+
+- The caller can pass `year=` and `tz=`.
+- Otherwise we use the latest year that does not put the event in the future compared with the file's modified time, and assume UTC.
+- Every inferred value is listed in `unmapped`, and the original text is kept in `metadata.original_time`. The choice is never silent.
+
+## 7. Event class mapping
+
+Class numbers and requirements were read from the 1.10.0 schema.
+
+### Phase 1: auth.log
+
+Message shapes come from the source of [OpenSSH](https://github.com/openssh/openssh-portable) (V_10_6_P2), [Linux-PAM](https://github.com/linux-pam/linux-pam) and [sudo](https://github.com/sudo-project/sudo), not from sample logs.
+
+| Message | OCSF class | Activity | Status |
+|---|---|---|---|
+| sshd `Accepted ...` | Authentication 3002 | Logon (1) | Success |
+| sshd `Failed ...`, `Invalid user ...`, too many attempts, `User ... not allowed` | Authentication 3002 | Logon (1) | Failure |
+| sshd connection opened / closed / reset | SSH Activity 4007 | Open (1) / Close (2) / Reset (3) | not set |
+| PAM session opened / closed | Authentication 3002 | Logon (1) / Logoff (2) | Success |
+| PAM authentication failure | Authentication 3002 | Logon (1) | Failure |
+| `sudo` command | Authentication 3002 | Account Switch (7), Substitute User (1) | Success or Failure |
+| Anything else with a valid header | Base Event 0 | Unknown (0) | not set |
+
+- **Checked:** one synthetic event for each of these passed the official 1.10.0 validator with 0 errors: failed logon, sudo, logoff, SSH close, Base Event and HTTP.
+- **`su`** is covered only through its PAM session lines for now. I have not read its own message formats yet.
+- **sudo is not Process Activity (1007).** That class needs a process ID or UID for the command, and sudo's log line does not give one. The validator rejects the event without one, and we would have to invent it. The command goes in `unmapped`.
+- **SSH has no protocol number in OCSF.** We use 99 (Other) with the text `SSH`.
+- **Severity is 0 (Unknown)** when the line has no priority prefix. We do not score failures ourselves.
+- **One line makes one event.** sshd writes both `Invalid user` and `Failed password for invalid user` for one attempt. Each event gets a `metadata.event_code` so users can avoid double counting.
+
+### Later formats (confirmed again at the start of each phase)
+
+| Format | Default class | Notes |
+|---|---|---|
+| Syslog 3164 / 5424 | Base Event 0 | sshd, PAM and sudo messages go to the Phase 1 parser |
+| nginx / Apache | HTTP Activity 4002 | Activity from the HTTP method; status 400 and above is Failure |
+| CEF, LEEF | **Open question** | See below |
+| CloudTrail | API Activity 6003 | `ConsoleLogin` to 3002, user changes to 3007, group changes to 3006 |
+
+**CEF and LEEF are wrappers, not event types.** A CEF line can be a firewall log, a login or an alert. slogparse and ocsf-mapper call everything a "finding", which is often wrong. I suggest Base Event by default, specific classes only through documented rules, and an option for users to add rules. We can settle this in Phase 4.
+
+## 8. Security
+
+| Threat | Defence |
+|---|---|
+| Crashes | Lints that ban `unwrap`, `expect`, `panic!` and unchecked indexing in the core, plus fuzzing |
+| Memory unsafety | `forbid(unsafe_code)` in the core and no hand-written `unsafe` in the Python layer. PyO3 and other dependencies do use `unsafe` internally |
+| Slow regex | No regex in the parsers; hand-written scanners with linear-time tests |
+| Huge input, gzip bombs | Limits below, enforced while streaming |
+| Invalid UTF-8 | Text fields use replacement characters, and the exact bytes are kept as base64 in `unmapped` |
+| Newlines and control characters | Always escaped in JSON output |
+| Forged fields | See below |
+| Vulnerable dependencies | `cargo audit` and `cargo deny` in CI |
+
+**Forged fields.** An attacker chooses the SSH username, and it can contain spaces. A username of `x from 10.0.0.1 port 22 ssh2` could make a simple parser report the wrong source IP. We will read the address from the end of the message, where sshd writes it, and flag the event if more than one reading is possible. This gets its own tests and fuzz target.
+
+**Default limits** (all configurable; going over one gives a structured error):
+
+| Limit | Default | Reason |
+|---|---|---|
+| Line length | 64 KiB | RFC 5424 says receivers should accept at least 2,048 bytes |
+| CloudTrail record | 1 MiB | AWS limits events to 256 KB from version 1.05 |
+| Nesting depth | 32 | My judgement |
+| Fields per event | 1,024 | My judgement |
+| Decompressed size | 8 GiB | My judgement; memory stays bounded anyway |
+
+## 9. Testing and benchmarks
+
+- **Spec tests** name the RFC section or source file they come from.
+- **Golden files**: synthetic input with expected OCSF, all schema-validated.
+- **Property tests** (hypothesis): never crashes, every input line is accounted for, `raw_data` matches the input, and one-line and file parsing agree.
+- **Fuzzing runs on Linux** (CI, plus Ubuntu under WSL here). cargo-fuzz needs nightly Rust, and its docs disagree on Windows: the README says it is unsupported, the book says it works.
+- **Benchmark**: lines/s and peak memory for dict, JSON lines and Arrow, on 1 and all threads, against slogparse and a plain Python regex. slogparse gets lines with a priority prefix, since it cannot read the others. The README will report where we lose.
+
+## 10. Risks and stop rule
+
+| Risk | Response |
+|---|---|
+| Tenzir ships a small, embeddable, cross-platform library | Check again at the start of each phase. This is the biggest risk |
+| Nobody needs it | Show Phase 1 to a few SOC analysts before building Phase 2 |
+| Dict output is not much faster than Python | Measure it in Phase 1; recommend JSON lines or Arrow in the docs |
+| OCSF changes often | One pinned version, upgraded on purpose with a golden file diff |
+| sshd wording differs by version and distribution | Unknown wording becomes a Base Event, never a lost line |
+| LEEF spec could not be read | IBM's site refused automated access (403). We need a copy before Phase 5 |
+
+**Stop rule.** After Phase 1, stop or rethink if single-thread JSON lines output is less than **10 times** slogparse's OCSF speed on the same lines, or if any golden event fails schema validation. The 10x figure is my proposal.
+
+## 11. Decisions needed
+
+1. **Go ahead**, given that Tenzir already covers sshd for Linux and Mac pipeline users? I recommend yes.
+2. **Name:** `logsmelt`?
+3. **Missing year and time zone:** infer and flag as in section 6, or return an error unless the caller supplies them? I recommend infer and flag.
+
+Approving Phase 1 also means installing maturin, nightly Rust, cargo-fuzz, cargo-audit, cargo-deny and the ocsf-toolkit v0.9.0 binary from its GitHub releases.
+
+## 12. Main sources
+
+- OCSF: [schema 1.10.0](https://schema.ocsf.io/1.10.0/), [changelog](https://github.com/ocsf/ocsf-schema/blob/main/CHANGELOG.md), [server routes](https://github.com/ocsf/ocsf-server/blob/main/lib/schema_web/router.ex)
+- Syslog: [RFC 3164](https://www.rfc-editor.org/rfc/rfc3164.txt), [RFC 5424](https://www.rfc-editor.org/rfc/rfc5424.txt), [Debian 12 rsyslog timestamp change](https://www.debian.org/releases/bookworm/amd64/release-notes/ch-information.en.html)
+- Web logs: [Apache mod_log_config](https://httpd.apache.org/docs/2.4/mod/mod_log_config.html), [nginx log module](https://nginx.org/en/docs/http/ngx_http_log_module.html)
+- [CEF version 27](https://www.microfocus.com/documentation/arcsight/arcsight-smartconnectors-24.1/pdfdoc/cef-implementation-standard/cef-implementation-standard.pdf) (January 2024)
+- CloudTrail: [record contents](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-event-reference-record-contents.html), [limits](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/WhatIsCloudTrail-Limits.html)
+- Tooling: [PyO3 parallelism](https://pyo3.rs/v0.30.1/parallelism.html), [PyO3 free-threading](https://pyo3.rs/v0.30.1/free-threading.html), [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz), [Rust Fuzz Book](https://rust-fuzz.github.io/book/cargo-fuzz/setup.html)

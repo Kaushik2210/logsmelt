@@ -1,0 +1,15 @@
+/target
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage
+/.venv
+/.tools
+/dist
+__pycache__/
+*.pyd
+*.so
+.pytest_cache/
+.hypothesis/
+.ruff_cache/
+.mypy_cache/
