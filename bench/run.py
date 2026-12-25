@@ -1,6 +1,6 @@
 """Speed and peak memory against slogparse and a plain regex.
 
-    python bench/run.py [--slogparse DIR]
+    python bench/run.py [--format authlog|syslog3164|syslog5424] [--slogparse DIR]
 
 DIR is a checkout of https://github.com/cwccie/slogparse (it is not on PyPI).
 Each case runs in its own process, so peak memory belongs to that case. Every
@@ -35,11 +35,35 @@ MESSAGES = [
 ]
 
 
+NEW_HEADER = re.compile(
+    r"<(\d+)>1 (\S+) (\S+) (\S+) (\S+) (\S+) (-|(?:\[[^ \]]+(?: [^ =\]]+=\"(?:[^\"\\]|\\.)*\")*\])+)(?: (.*))?"
+)
+ELEMENT = re.compile(r"\[([^ \]]+)((?: [^ =\]]+=\"(?:[^\"\\]|\\.)*\")*)\]")
+PARAM = re.compile(r" ([^ =\]]+)=\"((?:[^\"\\]|\\.)*)\"")
+
+
+def regex_dict_5424(line):
+    header = NEW_HEADER.match(line)
+    if not header:
+        return None
+    names = ("priority", "time", "host", "program", "pid", "msgid", "data", "message")
+    fields = dict(zip(names, header.groups(), strict=True))
+    if fields["data"] != "-":
+        fields["data"] = {name: dict(PARAM.findall(params)) for name, params in ELEMENT.findall(fields["data"])}
+    return with_message(fields)
+
+
 def regex_dict(line):
+    if line.startswith("1 ", line.find(">") + 1):
+        return regex_dict_5424(line)
     header = HEADER.match(line)
     if not header:
         return None
     fields = dict(zip(("priority", "time", "host", "program", "pid", "message"), header.groups(), strict=True))
+    return with_message(fields)
+
+
+def with_message(fields):
     for pattern in MESSAGES:
         if found := pattern.match(fields["message"]):
             fields.update(found.groupdict())
@@ -141,6 +165,7 @@ def child(name, path, repeats):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--slogparse", type=Path)
+    parser.add_argument("--format", choices=("authlog", "syslog3164", "syslog5424"), default="authlog")
     parser.add_argument("--lines", type=int, default=600_000, help="for logsmelt; slower tools get fewer")
     parser.add_argument("--child", nargs=3, help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -152,7 +177,8 @@ def main():
     if args.slogparse:
         environment["PYTHONPATH"] = str(args.slogparse)
     print(
-        f"{platform.platform()}, {platform.processor()}, {os.cpu_count()} threads, Python {platform.python_version()}\n"
+        f"{args.format}: {platform.platform()}, {platform.processor()}, {os.cpu_count()} threads, "
+        f"Python {platform.python_version()}\n"
     )
     print("| Case | Lines | Median lines/s | Slowest to fastest | Peak memory | Added by the work |")
     print("|---|--:|--:|--:|--:|--:|")
@@ -165,7 +191,7 @@ def main():
             count = args.lines // share
             path = Path(folder) / f"{count}.log"
             if not path.exists():
-                subprocess.run([sys.executable, HERE / "make_log.py", path, str(count), "--priority"], check=True)
+                subprocess.run([sys.executable, HERE / "make_log.py", path, str(count), args.format], check=True)
             command = [sys.executable, __file__, "--child", name, str(path), "5" if share < 25 else "3"]
             result = json.loads(subprocess.run(command, check=True, capture_output=True, env=environment).stdout)
             speeds = sorted(count / seconds for seconds in result["times"])
