@@ -13,3 +13,4 @@ __pycache__/
 .hypothesis/
 .ruff_cache/
 .mypy_cache/
+*.pdb

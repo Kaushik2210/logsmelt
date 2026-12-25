@@ -81,12 +81,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 # The class is always the first field, and quotes in text are escaped.
                 base_events += lines.count(b'{"class_uid":0,')
                 blank += batch.blank_lines
-                for error in batch.errors:
+                for failed in batch.errors:
                     errors += 1
-                    if error.reason in INCOMPLETE:
-                        incomplete = error
+                    if failed.reason in INCOMPLETE:
+                        incomplete = failed
                     if error_out:
-                        error_out.write(json.dumps(error_record(error)).encode() + b"\n")
+                        error_out.write(json.dumps(error_record(failed)).encode() + b"\n")
             out.flush()
     except OSError as error:
         print(f"logsmelt: {error}", file=sys.stderr)
