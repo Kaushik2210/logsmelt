@@ -112,6 +112,7 @@ fn detected(text: &str) -> Option<Format> {
 const LOGIND: &str = "Dec 25 10:00:00 web1 systemd-logind[1]: New session 4 of user al.\n";
 const SSHD: &str = "Dec 25 10:00:00 web1 sshd[7]: Connection closed by 203.0.113.9 port 4711\n";
 const KERNEL: &str = "Dec 25 10:00:00 web1 kernel: usb 1-1: new device\n";
+const ACCESS: &str = "203.0.113.9 - - [25/Dec/2026:10:00:00 +0000] \"GET / HTTP/1.1\" 200 5\n";
 const NEW: &str = "<34>1 2026-12-25T10:00:00Z web1 app - - - x\n";
 
 #[test]
@@ -121,10 +122,12 @@ fn a_file_gets_the_format_most_of_its_lines_show() {
     assert_eq!(detected(&format!("{SSHD}{KERNEL}{KERNEL}")), Some(Format::Syslog3164));
     assert_eq!(detected(&format!("{KERNEL}{NEW}{NEW}")), Some(Format::Syslog5424));
     assert_eq!(detected(&format!("{SSHD}{KERNEL}")), Some(Format::AuthLog));
+    assert_eq!(detected(&format!("{ACCESS}{ACCESS}hello\n")), Some(Format::Combined));
 }
 
 #[test]
 fn a_file_without_a_clear_majority_has_no_single_format() {
     assert_eq!(detected(&format!("{NEW}{KERNEL}")), None);
+    assert_eq!(detected(&format!("{ACCESS}{KERNEL}")), None);
     assert_eq!(detected(&format!("{NEW}hello\nworld\n")), None);
 }

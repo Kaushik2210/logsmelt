@@ -146,6 +146,39 @@ def test_a_file_may_mix_syslog_formats(log):
     assert [error.reason for error in batch.errors] == ["missing_header"]
 
 
+def test_access_logs_in_every_output(log):
+    line = '203.0.113.9 - bob [25/Dec/2026:10:00:00 +0530] "{}" 404 153 "http://a.example/" "x\\x22y"'
+    requests = ["GET /a?b=1 HTTP/1.1", "BREW http://c.example/pot HTTP/1.1", "\\x16\\x03"]
+    text = "".join(line.format(request) + "\n" for request in requests)
+    (batch,) = ls.parse_file(log(text + GOOD + "\n", name="access.log"))
+    assert batch.format == "combined"
+    assert not batch.errors
+    get, brew, tls, ssh = batch.to_dicts()
+    assert [json.loads(line) for line in batch.to_jsonl().splitlines()] == [get, brew, tls, ssh]
+    assert get["time"] == datetime(2026, 12, 25, 4, 30, tzinfo=UTC).timestamp() * 1000
+    assert get["http_request"]["user_agent"] == 'x"y'
+    assert ssh["class_uid"] == 3002
+
+    rows = pl.DataFrame(batch.to_arrow()).rows(named=True)
+    for row, event in zip(rows, (get, brew, tls, ssh), strict=True):
+        request, response = event.get("http_request", {}), event.get("http_response", {})
+        url = request.get("url", {})
+        assert row["activity_name"] == event.get("activity_name")
+        assert row["actor_user_name"] == event.get("actor", {}).get("user", {}).get("name")
+        assert row["http_method"] == request.get("http_method")
+        assert row["http_version"] == request.get("version")
+        assert row["url_string"] == url.get("url_string")
+        assert row["url_hostname"] == url.get("hostname")
+        assert row["url_path"] == url.get("path")
+        assert row["url_query_string"] == url.get("query_string")
+        assert row["referrer"] == request.get("referrer")
+        assert row["user_agent"] == request.get("user_agent")
+        assert row["http_response_code"] == response.get("code")
+        assert row["http_response_body_length"] == response.get("body_length")
+    assert [row["http_method"] for row in rows] == ["GET", None, None, None]
+    assert [row["activity_name"] for row in rows] == [None, "BREW", None, None]
+
+
 def test_file_with_good_bad_and_blank_lines(log):
     path = log(f"{GOOD}\n\nnot a log line\n{OTHER}\n")
     (batch,) = ls.parse_file(path)
@@ -238,5 +271,5 @@ def test_an_empty_file_has_no_batches(log):
 
 def test_versions():
     assert ls.OCSF_VERSION == "1.10.0"
-    assert ls.FORMATS == ("authlog", "syslog3164", "syslog5424")
+    assert ls.FORMATS == ("authlog", "syslog3164", "syslog5424", "combined")
     assert ls.__version__

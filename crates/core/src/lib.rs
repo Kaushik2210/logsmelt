@@ -16,6 +16,7 @@
 )]
 
 mod authlog;
+mod combined;
 mod error;
 mod event;
 mod header;
@@ -27,6 +28,7 @@ mod scan;
 mod sink;
 mod time;
 
+pub use combined::{Http, Url};
 pub use error::{ParseError, Reason};
 pub use event::{Class, Endpoint, Event, OCSF_VERSION, Status, User, Warnings};
 pub use json::JsonSink;
@@ -41,16 +43,19 @@ pub enum Format {
     AuthLog,
     Syslog3164,
     Syslog5424,
+    /// Combined and Common Log Format of nginx and Apache httpd.
+    Combined,
 }
 
 impl Format {
-    pub const ALL: [Format; 3] = [Format::AuthLog, Format::Syslog3164, Format::Syslog5424];
+    pub const ALL: [Format; 4] = [Format::AuthLog, Format::Syslog3164, Format::Syslog5424, Format::Combined];
 
     pub fn name(self) -> &'static str {
         match self {
             Format::AuthLog => "authlog",
             Format::Syslog3164 => "syslog3164",
             Format::Syslog5424 => "syslog5424",
+            Format::Combined => "combined",
         }
     }
 
@@ -107,7 +112,10 @@ pub fn detect(line: &Line<'_>) -> Option<Format> {
             header.is_clearly_rfc3164().then_some(Format::Syslog3164)
         };
     }
-    is_rfc5424(text).then_some(Format::Syslog5424)
+    if is_rfc5424(text) {
+        return Some(Format::Syslog5424);
+    }
+    combined::parse(text).is_ok_and(|access| access.is_clear()).then_some(Format::Combined)
 }
 
 /// The header is enough: the structured data may be cut off (RFC 5424 section 6.1).
@@ -120,6 +128,7 @@ pub fn has_structure(line: &Line<'_>, format: Format) -> bool {
     match format {
         Format::AuthLog | Format::Syslog3164 => header::parse(line.text()).is_some(),
         Format::Syslog5424 => is_rfc5424(line.text()),
+        Format::Combined => combined::parse(line.text()).is_ok(),
     }
 }
 
@@ -181,6 +190,11 @@ fn parse_as<'a>(format: Format, line: &'a Line<'a>, options: &Options) -> Result
             event.warnings.nonstandard_header = message.nonstandard;
             event.warnings.malformed_structured_data = message.malformed_data;
             Ok(event)
+        }
+        Format::Combined => {
+            let access = combined::parse(text)?;
+            let time = access.time(options).ok_or(Reason::BadTimestamp)?;
+            Ok(access.event(line, time))
         }
     }
 }

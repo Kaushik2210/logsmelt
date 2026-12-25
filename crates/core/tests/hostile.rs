@@ -89,6 +89,38 @@ fn time_grows_linearly_with_line_length() {
 }
 
 #[test]
+fn access_logs_take_linear_time() {
+    let start = "203.0.113.9 - ";
+    let begun = "203.0.113.9 - - [10/Oct/2000:13:55:36 -0700] \"";
+    let shapes = [
+        (start, "] \""),
+        (start, " [10/Oct/2000:13:55:36 -0700] \""),
+        (start, " ["),
+        (begun, "\\\\"),
+        (begun, "\\x41"),
+        (begun, "?://@"),
+        (&format!("{begun}GET http://"), "a:"),
+        (&format!("{begun}GET http://"), "@["),
+        (&format!("{begun}GET / HTTP/1.1\" 200 5 "), "\"\" "),
+    ];
+    for (start, unit) in shapes {
+        let measure = |repeats: usize| {
+            let line = format!("{start}{}\" 200 5", unit.repeat(repeats));
+            let decoded = Line::new(line.as_bytes());
+            (0..5)
+                .map(|_| {
+                    let begin = Instant::now();
+                    std::hint::black_box(parse_line(&decoded, &options()));
+                    begin.elapsed().as_secs_f64()
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        let (small, large) = (measure(4_000), measure(32_000));
+        assert!(large < small * 30.0 + 0.0005, "{unit:?}: {small} s then {large} s");
+    }
+}
+
+#[test]
 fn structured_data_takes_linear_time() {
     let shapes = [
         ("", "[a@1]"),

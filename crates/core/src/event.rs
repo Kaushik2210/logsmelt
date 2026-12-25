@@ -1,4 +1,6 @@
+use crate::combined::{Http, Url};
 use crate::json::JsonSink;
+use crate::line::Line;
 use crate::rfc5424::StructuredData;
 use crate::scan::is_ip;
 use crate::sink::Sink;
@@ -12,6 +14,7 @@ pub enum Class {
     Base,
     Authentication,
     SshActivity,
+    HttpActivity,
 }
 
 impl Class {
@@ -20,6 +23,7 @@ impl Class {
             Class::Base => 0,
             Class::Authentication => 3002,
             Class::SshActivity => 4007,
+            Class::HttpActivity => 4002,
         }
     }
 
@@ -27,7 +31,7 @@ impl Class {
         match self {
             Class::Base => 0,
             Class::Authentication => 3,
-            Class::SshActivity => 4,
+            Class::SshActivity | Class::HttpActivity => 4,
         }
     }
 }
@@ -117,6 +121,10 @@ pub struct Warnings {
     pub nonstandard_header: bool,
     /// The structured data could not be read and was left in the message.
     pub malformed_structured_data: bool,
+    /// The server refused the login, so the user name is only a claim.
+    pub unverified_user: bool,
+    /// An escape does not stand for valid text, so its field is kept as written.
+    pub undecoded_escape: bool,
 }
 
 impl Warnings {
@@ -127,6 +135,8 @@ impl Warnings {
             self.control_characters.then_some("control_characters"),
             self.nonstandard_header.then_some("nonstandard_header"),
             self.malformed_structured_data.then_some("malformed_structured_data"),
+            self.unverified_user.then_some("unverified_user"),
+            self.undecoded_escape.then_some("undecoded_escape"),
         ]
         .into_iter()
         .flatten()
@@ -153,6 +163,7 @@ pub struct Event<'a> {
     pub program: Option<&'a str>,
     pub pid: Option<&'a str>,
     pub user: User<'a>,
+    /// Who acted, for messages about accounts. `Event::actor` covers every class.
     pub actor: User<'a>,
     pub src: Endpoint<'a>,
     pub dst: Endpoint<'a>,
@@ -169,10 +180,69 @@ pub struct Event<'a> {
     pub structured_data: StructuredData<'a>,
     /// Version of the syslog protocol, if the line says so.
     pub log_version: Option<&'static str>,
+    pub http: Option<Box<Http<'a>>>,
     pub warnings: Warnings,
 }
 
 impl<'a> Event<'a> {
+    /// A Base Event with the parts that every format has.
+    pub(crate) fn new(line: &'a Line<'a>, time: EventTime<'a>) -> Self {
+        Self {
+            class: Class::Base,
+            activity_id: 0,
+            code: "unrecognized",
+            product: "unknown",
+            time,
+            severity_id: 0,
+            facility: None,
+            status: None,
+            status_code: None,
+            status_detail: None,
+            message: "",
+            raw: line.text(),
+            invalid_bytes: line.invalid_bytes(),
+            host: None,
+            program: None,
+            pid: None,
+            user: User::default(),
+            actor: User::default(),
+            src: Endpoint::default(),
+            dst: Endpoint::default(),
+            service: None,
+            over_ssh: false,
+            switches_user: false,
+            count: None,
+            invalid_user: false,
+            user_missing: false,
+            extra: Vec::new(),
+            structured_data: StructuredData::default(),
+            log_version: None,
+            http: None,
+            warnings: Warnings {
+                invalid_utf8: line.invalid_bytes().is_some(),
+                control_characters: has_control(line.text()),
+                ..Warnings::default()
+            },
+        }
+    }
+
+    pub fn actor(&self) -> User<'_> {
+        self.http.as_ref().map_or(self.actor, |http| http.user())
+    }
+
+    /// Only for activities without a number in OCSF.
+    pub fn activity_name(&self) -> Option<&'a str> {
+        self.http.as_ref()?.other_method()
+    }
+
+    fn log_format(&self) -> &'static str {
+        match &self.http {
+            None => "syslog",
+            Some(http) if http.common => "common",
+            Some(_) => "combined",
+        }
+    }
+
     pub fn type_uid(&self) -> i64 {
         self.class.uid().saturating_mul(100).saturating_add(self.activity_id)
     }
@@ -223,6 +293,7 @@ impl<'a> Event<'a> {
         sink.int("class_uid", self.class.uid())?;
         sink.int("category_uid", self.class.category_uid())?;
         sink.int("activity_id", self.activity_id)?;
+        optional(sink, "activity_name", self.activity_name())?;
         sink.int("type_uid", self.type_uid())?;
         sink.int("severity_id", self.severity_id)?;
         sink.int("time", self.time.epoch_ms)?;
@@ -248,9 +319,9 @@ impl<'a> Event<'a> {
             sink.int("type_id", 0)?;
             sink.end()?;
         }
-        if self.actor != User::default() {
+        if self.actor() != User::default() {
             sink.begin("actor")?;
-            self.actor.write("user", sink)?;
+            self.actor().write("user", sink)?;
             sink.end()?;
         }
         self.user.write("user", sink)?;
@@ -271,6 +342,9 @@ impl<'a> Event<'a> {
         if self.switches_user {
             sink.int("account_switch_type_id", 1)?;
         }
+        if let Some(http) = &self.http {
+            http.write(sink)?;
+        }
         sink.text("raw_data", self.raw)?;
         sink.begin("unmapped")?;
         self.write_unmapped(sink)?;
@@ -280,7 +354,7 @@ impl<'a> Event<'a> {
     fn write_metadata<S: Sink>(&self, sink: &mut S) -> Result<(), S::Error> {
         sink.begin("metadata")?;
         sink.text("version", OCSF_VERSION)?;
-        if self.host.is_some() || self.actor != User::default() {
+        if self.host.is_some() || self.actor() != User::default() {
             // The profile that `device`, and `actor` on SSH events, belong to.
             sink.list("profiles", &mut ["host"].into_iter())?;
         }
@@ -288,7 +362,7 @@ impl<'a> Event<'a> {
         sink.text("name", self.product)?;
         sink.end()?;
         sink.text("event_code", self.code)?;
-        sink.text("log_format", "syslog")?;
+        sink.text("log_format", self.log_format())?;
         optional(sink, "log_version", self.log_version)?;
         optional(sink, "log_provider", self.program)?;
         if let (Some(facility), Some(name)) = (self.facility, self.facility_name()) {
@@ -328,6 +402,46 @@ impl<'a> Event<'a> {
         }
         Ok(())
     }
+}
+
+impl Http<'_> {
+    fn write<S: Sink>(&self, sink: &mut S) -> Result<(), S::Error> {
+        if self.url.is_some() || self.referrer.is_some() || self.user_agent.is_some() {
+            sink.begin("http_request")?;
+            optional(sink, "http_method", self.known_method())?;
+            if let Some(url) = &self.url {
+                url.write(sink)?;
+            }
+            optional(sink, "version", self.version.as_deref())?;
+            optional(sink, "referrer", self.referrer.as_deref())?;
+            optional(sink, "user_agent", self.user_agent.as_deref())?;
+            sink.end()?;
+        }
+        sink.begin("http_response")?;
+        sink.int("code", self.status.into())?;
+        sink.int("body_length", self.body_length)?;
+        sink.end()
+    }
+}
+
+impl Url<'_> {
+    fn write<S: Sink>(&self, sink: &mut S) -> Result<(), S::Error> {
+        sink.begin("url")?;
+        optional(sink, "url_string", self.full.as_deref())?;
+        optional(sink, "scheme", self.scheme)?;
+        optional(sink, "hostname", self.hostname)?;
+        if let Some(port) = self.port {
+            sink.int("port", port.into())?;
+        }
+        optional(sink, "path", self.path.as_deref())?;
+        optional(sink, "query_string", self.query.as_deref())?;
+        sink.end()
+    }
+}
+
+/// Tabs are common in logs and harmless.
+pub fn has_control(text: &str) -> bool {
+    text.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
 fn optional<S: Sink>(sink: &mut S, key: &'static str, value: Option<&str>) -> Result<(), S::Error> {

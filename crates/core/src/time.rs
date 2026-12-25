@@ -141,6 +141,29 @@ impl<'a> Stamp<'a> {
         ))
     }
 
+    /// Whether `clf` applies: the length and separators are right.
+    pub fn looks_like_clf(text: &str) -> bool {
+        matches!(text.as_bytes(), [_, _, b'/', _, _, _, b'/', _, _, _, _, b':', _, _, b':', _, _, b':', _, _, b' ', b'+' | b'-', zone @ ..]
+            if zone.len() == 4)
+    }
+
+    /// httpd's %t and nginx's $time_local: `10/Oct/2000:13:55:36 -0700`
+    pub fn clf(original: &'a str) -> Option<Self> {
+        let bytes = original.as_bytes();
+        let (hour, minute, second) = clock(bytes.get(12..20)?)?;
+        Some(Self {
+            original,
+            year: Some(digits(bytes.get(7..11)?)?.try_into().ok()?),
+            month: month(bytes.get(3..6)?)?,
+            day: digits(bytes.get(..2)?)?.try_into().ok()?,
+            hour,
+            minute,
+            second,
+            nanos: 0,
+            offset: Some(offset(original.get(21..)?)?),
+        })
+    }
+
     /// RFC 3339: `2026-12-25T10:00:00.123456+05:30`
     fn iso(text: &'a str) -> Option<(Self, &'a str)> {
         let original = text.split(' ').next()?;

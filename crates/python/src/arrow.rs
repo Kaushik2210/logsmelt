@@ -1,7 +1,7 @@
 use arrow_array::builder::{Int32Builder, Int64Builder, StringBuilder, TimestampMillisecondBuilder};
 use arrow_array::{Array, ArrayIterator, ArrayRef, RecordBatch, StructArray, TimestampMillisecondArray};
 use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
-use logsmelt_core::{Event, OCSF_VERSION};
+use logsmelt_core::{Event, Http, OCSF_VERSION, Url};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
@@ -99,6 +99,7 @@ columns! {
     class_uid: Int32Builder = small(event.class.uid());
     category_uid: Int32Builder = small(event.class.category_uid());
     activity_id: Int32Builder = small(event.activity_id);
+    activity_name: StringBuilder = event.activity_name();
     type_uid: Int64Builder = Some(event.type_uid());
     severity_id: Int32Builder = small(event.severity_id);
     status_id: Int32Builder = event.status.and_then(|status| small(status.id()));
@@ -116,8 +117,8 @@ columns! {
     device_ip: StringBuilder = event.device().ip;
     user_name: StringBuilder = event.user.name;
     user_uid: StringBuilder = event.user.uid;
-    actor_user_name: StringBuilder = event.actor.name;
-    actor_user_uid: StringBuilder = event.actor.uid;
+    actor_user_name: StringBuilder = event.actor().name;
+    actor_user_uid: StringBuilder = event.actor().uid;
     src_ip: StringBuilder = event.src.ip;
     src_hostname: StringBuilder = event.src.hostname;
     src_port: Int32Builder = event.src.port.map(i32::from);
@@ -126,9 +127,27 @@ columns! {
     dst_port: Int32Builder = event.destination().port.map(i32::from);
     service_name: StringBuilder = event.service;
     auth_protocol: StringBuilder = event.over_ssh.then_some("SSH");
+    http_method: StringBuilder = http(event).and_then(|http| http.known_method());
+    http_version: StringBuilder = http(event).and_then(|http| http.version.as_deref());
+    url_string: StringBuilder = url(event).and_then(|url| url.full.as_deref());
+    url_hostname: StringBuilder = url(event).and_then(|url| url.hostname);
+    url_path: StringBuilder = url(event).and_then(|url| url.path.as_deref());
+    url_query_string: StringBuilder = url(event).and_then(|url| url.query.as_deref());
+    referrer: StringBuilder = http(event).and_then(|http| http.referrer.as_deref());
+    user_agent: StringBuilder = http(event).and_then(|http| http.user_agent.as_deref());
+    http_response_code: Int32Builder = http(event).map(|http| http.status.into());
+    http_response_body_length: Int64Builder = http(event).map(|http| http.body_length);
     ocsf_version: StringBuilder = Some(OCSF_VERSION);
     raw_data: StringBuilder = Some(event.raw);
     unmapped: StringBuilder = unmapped_json(event);
+}
+
+fn http<'e, 'a>(event: &'e Event<'a>) -> Option<&'e Http<'a>> {
+    event.http.as_deref()
+}
+
+fn url<'e, 'a>(event: &'e Event<'a>) -> Option<&'e Url<'a>> {
+    http(event)?.url.as_ref()
 }
 
 fn small(value: i64) -> Option<i32> {
