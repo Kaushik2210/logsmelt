@@ -1,0 +1,181 @@
+"""Speed and peak memory against slogparse and a plain regex.
+
+    python bench/run.py [--slogparse DIR]
+
+DIR is a checkout of https://github.com/cwccie/slogparse (it is not on PyPI).
+Each case runs in its own process, so peak memory belongs to that case. Every
+tool reads the same file line by line or batch by batch and keeps nothing.
+"""
+
+import argparse
+import json
+import os
+import platform
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).parent
+
+HEADER = re.compile(r"(?:<(\d+)>)?(\w{3} [ \d]\d [\d:]{8}) (\S+) ([^\s:\[]+)(?:\[(\d+)\])?: (.*)")
+ADDRESS = r"(?P<ip>\S+) port (?P<port>\d+)"
+MESSAGES = [
+    re.compile(p)
+    for p in (
+        r"(?P<result>Accepted|Failed) (?P<method>\S+) for (?:invalid user )?(?P<user>.*) from " + ADDRESS,
+        r"(?P<result>Invalid user) (?P<user>.*) from " + ADDRESS,
+        r"(?P<result>Connection closed by|Received disconnect from) (?:invalid user (?P<user>.*) )?" + ADDRESS,
+        r"\s*(?P<user>\S+) : .*USER=(?P<target>\S+) ; COMMAND=(?P<command>.*)",
+        r"pam_unix\((?P<service>[^)]*)\): session (?P<result>\w+) for user (?P<user>[^\s(]+)",
+    )
+]
+
+
+def regex_dict(line):
+    header = HEADER.match(line)
+    if not header:
+        return None
+    fields = dict(zip(("priority", "time", "host", "program", "pid", "message"), header.groups(), strict=True))
+    for pattern in MESSAGES:
+        if found := pattern.match(fields["message"]):
+            fields.update(found.groupdict())
+            break
+    return fields
+
+
+def text_lines(path):
+    with open(path, encoding="utf8") as file:
+        for line in file:
+            yield line.rstrip("\n")
+
+
+def logsmelt_case(output, threads):
+    import logsmelt
+
+    def run(path, sink):
+        events = 0
+        for batch in logsmelt.parse_file(path, threads=threads):
+            result = getattr(batch, output)()
+            if output == "to_jsonl":
+                sink.write(result)
+                events += batch.line_count - len(batch.errors)
+            else:
+                events += len(result)
+        return events
+
+    return run
+
+
+def regex_case(as_json):
+    def run(path, sink):
+        events = 0
+        for line in text_lines(path):
+            event = regex_dict(line)
+            if event is not None:
+                events += 1
+                if as_json:
+                    sink.write(json.dumps(event).encode() + b"\n")
+        return events
+
+    return run
+
+
+def slogparse_case():
+    import logging
+
+    from slogparse import LogParser
+
+    logging.disable(logging.CRITICAL)
+    parser = LogParser()
+
+    def run(path, sink):
+        events = 0
+        for line in text_lines(path):
+            event = parser.parse(line, ocsf=True)
+            sink.write(json.dumps(event, default=str).encode() + b"\n")
+            events += 1
+        return events
+
+    return run
+
+
+CASES = {
+    "logsmelt JSON lines, 1 thread": lambda: logsmelt_case("to_jsonl", 1),
+    "logsmelt JSON lines, all threads": lambda: logsmelt_case("to_jsonl", None),
+    "logsmelt Arrow, 1 thread": lambda: logsmelt_case("to_arrow", 1),
+    "logsmelt Arrow, all threads": lambda: logsmelt_case("to_arrow", None),
+    "logsmelt dicts": lambda: logsmelt_case("to_dicts", 1),
+    "regex, dict (not OCSF)": lambda: regex_case(False),
+    "regex, JSON lines (not OCSF)": lambda: regex_case(True),
+    "slogparse, OCSF JSON lines": lambda: slogparse_case(),
+}
+
+
+def peak_memory() -> int:
+    if sys.platform == "win32":
+        import psutil
+
+        return psutil.Process().memory_info().peak_wset
+    import resource
+
+    scale = 1 if sys.platform == "darwin" else 1024
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * scale
+
+
+def child(name, path, repeats):
+    run = CASES[name]()
+    ready = peak_memory()
+    times = []
+    for _ in range(repeats):
+        with tempfile.TemporaryFile() as sink:
+            begin = time.perf_counter()
+            events = run(path, sink)
+            times.append(time.perf_counter() - begin)
+    print(json.dumps({"times": times, "events": events, "ready": ready, "peak": peak_memory()}))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--slogparse", type=Path)
+    parser.add_argument("--lines", type=int, default=600_000, help="for logsmelt; slower tools get fewer")
+    parser.add_argument("--child", nargs=3, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.child:
+        name, path, repeats = args.child
+        return child(name, path, int(repeats))
+
+    environment = dict(os.environ, PYTHONUTF8="1")
+    if args.slogparse:
+        environment["PYTHONPATH"] = str(args.slogparse)
+    print(
+        f"{platform.platform()}, {platform.processor()}, {os.cpu_count()} threads, Python {platform.python_version()}\n"
+    )
+    print("| Case | Lines | Median lines/s | Slowest to fastest | Peak memory | Added by the work |")
+    print("|---|--:|--:|--:|--:|--:|")
+    with tempfile.TemporaryDirectory() as folder:
+        for name in CASES:
+            if name.startswith("slogparse") and not args.slogparse:
+                continue
+            # Enough lines for seconds of work each, without waiting minutes for the slow ones.
+            share = 25 if name.startswith("slogparse") else 5 if name.startswith("regex") or "dicts" in name else 1
+            count = args.lines // share
+            path = Path(folder) / f"{count}.log"
+            if not path.exists():
+                subprocess.run([sys.executable, HERE / "make_log.py", path, str(count), "--priority"], check=True)
+            command = [sys.executable, __file__, "--child", name, str(path), "5" if share < 25 else "3"]
+            result = json.loads(subprocess.run(command, check=True, capture_output=True, env=environment).stdout)
+            speeds = sorted(count / seconds for seconds in result["times"])
+            assert result["events"] == count, (name, result["events"])
+            print(
+                f"| {name} | {count:,} | {statistics.median(speeds):,.0f} | {speeds[0]:,.0f} to {speeds[-1]:,.0f} "
+                f"| {result['peak'] / 1e6:.0f} MB | {(result['peak'] - result['ready']) / 1e6:.0f} MB |",
+                flush=True,
+            )
+
+
+if __name__ == "__main__":
+    main()
