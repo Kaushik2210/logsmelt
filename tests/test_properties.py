@@ -20,6 +20,8 @@ HEADERS = [
     "<34>1 - - ",
     '203.0.113.9 - - [25/Dec/2026:10:00:00 +0000] "',
     "203.0.113.9 - ",
+    "CEF:0|a|b|1|2|n|5|",
+    "<134>Dec 25 10:00:00 fw1 CEF:0|a|",
     "",
 ]
 PROGRAMS = [
@@ -41,6 +43,8 @@ PIECES = [
     "(uid=0)", " : ", "TTY=pts/0 ; ", "PWD=/ ; ", "USER=root ; ", "COMMAND=/bin/ls", "message repeated 2 times: [", "]",
     'x="', '"', '\\', '\\"', "[b@2", "=", "-", "\ufeff",
     '] "', " [25/Dec/2026:10:00:00 +0000]", "GET ", " HTTP/1.1", '" 404 ', "://", "@", "?", "\\x41", "\\xff",
+    "|", "src=", " dst=", " dpt=", " rt=", " act=", " suser=", "Dec 25 2026 10:00:00 ", "1798192800000", "CEF:0|",
+    "\\=", "\\n",
 ]  # fmt: skip
 messages = st.lists(st.sampled_from(PIECES) | st.text(max_size=8), max_size=12).map("".join)
 log_text = st.builds(lambda h, p, m: h + p + m, st.sampled_from(HEADERS), st.sampled_from(PROGRAMS), messages)
@@ -173,3 +177,34 @@ def test_nothing_a_client_sends_moves_into_another_field(user, path, referrer, a
     assert request["url"]["path"] + ("" if query is None else f"?{query}") == f"/{path}"
     assert (request.get("referrer"), request.get("user_agent")) == (known(referrer), known(agent))
     assert set(event["unmapped"]) <= {"parse_warnings"}
+
+
+def cef_header(text):
+    return text.replace("\\", r"\\").replace("|", r"\|").replace("\n", " ")
+
+
+def cef_value(text):
+    return text.replace("\\", r"\\").replace("=", r"\=").replace("\n", r"\n").replace("\r", r"\r")
+
+
+tricky = st.lists(
+    st.sampled_from([" ", "|", "\\", "=", " src=6.6.6.6", " act=allow", "\n", "\r", '"', "CEF:0|"])
+    | st.text(st.characters(exclude_categories=["Cs"]), max_size=5),
+    max_size=8,
+).map("".join)
+
+
+@given(tricky, tricky, st.dictionaries(st.from_regex(r"\Ax[A-Za-z0-9]{0,6}\Z"), tricky, max_size=5), tricky)
+def test_no_cef_value_moves_into_another_field(product, name, custom, user):
+    pairs = "".join(f"{key}={cef_value(value)} " for key, value in custom.items())
+    text = f"CEF:0|v|{cef_header(product)}|1|2|{cef_header(name)}|5|suser={cef_value(user)} {pairs}src=203.0.113.9 "
+    text += "dst=192.0.2.1 dpt=22 act=deny"
+    event = ls.parse(text).to_dict()
+    assert event["src_endpoint"] == {"ip": "203.0.113.9"}
+    assert event["dst_endpoint"] == {"ip": "192.0.2.1", "port": 22}
+    assert event["action"] == "Denied"
+    assert event["metadata"]["product"]["name"] == (product.replace("\n", " ") or "unknown")
+    assert event["message"] == name.replace("\n", " ")
+    assert event.get("actor", {}).get("user", {}).get("name") == (user or None)
+    assert event["unmapped"]["extension"] == {**custom, "act": "deny"} | ({} if user else {"suser": ""})
+    assert set(event["unmapped"].get("parse_warnings", [])) <= {"control_characters"}

@@ -1,0 +1,16 @@
+<134>Dec 25 10:00:00 fw1 CEF:0|Acme|Edge Firewall|7.2|100|Connection denied|5|rt=1798192800000 dvc=192.0.2.254 dvchost=fw1 externalId=77 act=Drop app=SSH proto=TCP src=203.0.113.9 shost=pc1.example spt=50000 dst=192.0.2.1 dhost=www.example dpt=22 deviceDirection=0 in=10 out=20 cnt=3 reason=policy 4 cs1Label=Rule Name cs1=deny all
+CEF:1|Acme|Edge Firewall|7.2|101|Connection allowed|Low|rt=Dec 25 2026 10:00:01.250 UTC act=allow proto=17 src=2001:db8::1 dst=2001:db8::2 dpt=53 deviceDirection=1
+CEF:0|Acme|Edge Firewall|7.2|102|Ping|1|rt=Dec 25 2026 02:00:02 PST act=reset proto=200 src=203.0.113.9 dst=192.0.2.1
+<134>1 2026-12-25T10:00:03.5Z relay1 agent p1 m1 [x@32473 a="b"] CEF:0|Acme|Vault|3|login|Admin login|3|dvchost=vault1 suser=CORP\\alice suid=1001 duser=root src=203.0.113.9 outcome=success
+Dec 25 10:00:04 vault1 agent[7]: CEF:0|Acme|Vault|3|login|Admin login|Very-High|suser=mallory outcome=failure reason=bad password
+CEF:0|Acme|Vault|3|job|Backup|Unknown|outcome=partial start=Dec 25 2026 09:00:00 IST end=Dec 25 2026 10:00:05 IST filePath=C:\Program Files\x fname=my file.txt
+CEF:0|Acme|Proxy|3|dup|Repeated key|5|rt=1798192806000 src=203.0.113.9 dst=192.0.2.1 dpt=1 msg=hello src=198.51.100.7
+CEF:0|Acme|Proxy|3|url|Unescaped|5|rt=1798192807000 request=https://shop.example/?id=1&b=2 src=203.0.113.9
+CEF:0|Acme|Proxy|3|t|Unreadable time|5|rt=3/30/2022 10:55:34 AM end=1798192808000
+CEF:0|Acme|Proxy|3|t|Seconds, not milliseconds|5|rt=1798192809
+CEF:0||||||||
+CEF:0|Acme|Proxy|3|x\=1|pipe \| here|11| free text parse_warnings=x _a.b[0]=1 empty= msg=two\nlines
+Dec 25 10:00:12 fw1 CEF:0|Acme|Edge
+CEF:2|Acme|Proxy|3|1|n|5|
+CEF:0|Acme|Proxy|3|1|n|5
+Dec 25 10:00:15 web1 sshd[1]: Invalid user CEF:0|Evil|x|1|1|n|10|src=1.1.1.1 from 203.0.113.9 port 22

@@ -179,6 +179,46 @@ def test_access_logs_in_every_output(log):
     assert [row["activity_name"] for row in rows] == [None, "BREW", None, None]
 
 
+def test_cef_in_every_output(log):
+    head = "CEF:0|Acme|Wall|2.1|42|Connection denied|5|"
+    lines = [
+        head + "src=203.0.113.9 spt=4711 dst=192.0.2.1 dpt=22 proto=TCP app=SSH act=drop rt=1798192800000",
+        "Dec 25 10:00:00 fw1 " + head + r"suser=CORP\\bob msg=a \= b",
+        "CEF:0|cut off",
+    ]
+    # Half of the lines are not enough to say what the file is.
+    (batch,) = ls.parse_file(log("\n".join([*lines, GOOD]), name="mixed.log"))
+    assert batch.format == "unknown"
+    (batch,) = ls.parse_file(log("\n".join([*lines, GOOD, lines[0]]), name="fw.log"))
+    assert batch.format == "cef"
+    assert [(e.line_number, e.reason) for e in batch.errors] == [(3, "missing_fields")]
+    denied, base, ssh, again = batch.to_dicts()
+    assert denied == again
+    assert [json.loads(line) for line in batch.to_jsonl().splitlines()] == [denied, base, ssh, again]
+    assert [event["class_uid"] for event in (denied, base, ssh)] == [4001, 0, 3002]
+    assert base["unmapped"]["extension"] == {"msg": "a = b"}
+
+    rows = pl.DataFrame(batch.to_arrow()).rows(named=True)
+    for row, event in zip(rows, (denied, base, ssh, again), strict=True):
+        product = event["metadata"]["product"]
+        assert (row["product_name"], row["product_vendor_name"]) == (product["name"], product.get("vendor_name"))
+        assert (row["event_code"], row["message"]) == (event["metadata"]["event_code"], event["message"])
+        assert row["action"] == event.get("action")
+        assert row["protocol_name"] == event.get("connection_info", {}).get("protocol_name")
+        assert row["app_protocol_name"] == event.get("app_protocol_name")
+        assert row["actor_user_name"] == event.get("actor", {}).get("user", {}).get("name")
+        assert row["dst_port"] == event.get("dst_endpoint", {}).get("port")
+    assert [row["action"] for row in rows] == ["Denied", None, None, "Denied"]
+    assert rows[1]["actor_user_name"] == "CORP\\bob"
+
+
+def test_cef_inside_a_syslog_file(log):
+    syslog = "<13>Dec 25 10:00:00 web1 app: hello\n"
+    (batch,) = ls.parse_file(log(syslog * 3 + "<134>Dec 25 10:00:00 fw1 CEF:0|a|b|1|2|n|3|k=v\n"))
+    assert batch.format == "syslog3164"
+    assert [event["metadata"]["log_format"] for event in batch.to_dicts()] == ["syslog"] * 3 + ["cef"]
+
+
 def test_file_with_good_bad_and_blank_lines(log):
     path = log(f"{GOOD}\n\nnot a log line\n{OTHER}\n")
     (batch,) = ls.parse_file(path)
@@ -271,5 +311,5 @@ def test_an_empty_file_has_no_batches(log):
 
 def test_versions():
     assert ls.OCSF_VERSION == "1.10.0"
-    assert ls.FORMATS == ("authlog", "syslog3164", "syslog5424", "combined")
+    assert ls.FORMATS == ("authlog", "syslog3164", "syslog5424", "combined", "cef")
     assert ls.__version__
