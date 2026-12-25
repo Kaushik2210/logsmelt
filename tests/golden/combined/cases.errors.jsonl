@@ -1,0 +1,5 @@
+{"line_number": 27, "reason": "bad_timestamp", "message": "the timestamp is not a real date and time", "raw": "203.0.113.9 - - [31/Feb/2026:10:00:25 +0000] \"GET / HTTP/1.1\" 200 5 \"-\" \"-\""}
+{"line_number": 28, "reason": "missing_fields", "message": "the line does not have the fields that this format requires", "raw": "203.0.113.9 - - [2026-12-25T10:00:26+00:00] \"GET / HTTP/1.1\" 200 5 \"-\" \"-\""}
+{"line_number": 29, "reason": "missing_fields", "message": "the line does not have the fields that this format requires", "raw": "203.0.113.9 - - [25/Dec/2026:10:00:27 +0000] \"GET / HTTP/1.1\" 200"}
+{"line_number": 30, "reason": "missing_fields", "message": "the line does not have the fields that this format requires", "raw": "203.0.113.9 - - [25/Dec/2026:10:00:28 +0000] \"GET /a\"b HTTP/1.1\" 200 5 \"-\" \"-\""}
+{"line_number": 31, "reason": "missing_fields", "message": "the line does not have the fields that this format requires", "raw": "Dec 25 10:00:29 web1 nginx: not an access log line"}

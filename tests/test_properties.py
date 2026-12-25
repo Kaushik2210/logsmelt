@@ -18,15 +18,29 @@ HEADERS = [
     "<13>",
     "<34>1 2026-12-25T10:00:00.5Z web1 ",
     "<34>1 - - ",
+    '203.0.113.9 - - [25/Dec/2026:10:00:00 +0000] "',
+    "203.0.113.9 - ",
     "",
 ]
-PROGRAMS = ["sshd[1]: ", "sudo: ", "su[1]: ", "CRON[2]: ", "kernel: ", "sshd 1 - - ", "app - ID1 [a@1 ", "", "- - - "]
+PROGRAMS = [
+    "sshd[1]: ",
+    "sudo: ",
+    "su[1]: ",
+    "CRON[2]: ",
+    "kernel: ",
+    "sshd 1 - - ",
+    "app - ID1 [a@1 ",
+    "",
+    "- - - ",
+    'GET /a?b HTTP/1.1" 200 5 "-" "',
+]
 PIECES = [
     "Failed password for ", "Accepted publickey for ", "invalid user ", "Invalid user ", " from ", "203.0.113.9",
     " port ", "4711", " ssh2", ": ", " [preauth]", "Connection closed by ", "Disconnecting ", "pam_unix(sshd:auth): ",
     "authentication failure; logname= uid=0 euid=0 tty= ruser= rhost=", " user=", "session opened for user ", " by ",
     "(uid=0)", " : ", "TTY=pts/0 ; ", "PWD=/ ; ", "USER=root ; ", "COMMAND=/bin/ls", "message repeated 2 times: [", "]",
     'x="', '"', '\\', '\\"', "[b@2", "=", "-", "\ufeff",
+    '] "', " [25/Dec/2026:10:00:00 +0000]", "GET ", " HTTP/1.1", '" 404 ', "://", "@", "?", "\\x41", "\\xff",
 ]  # fmt: skip
 messages = st.lists(st.sampled_from(PIECES) | st.text(max_size=8), max_size=12).map("".join)
 log_text = st.builds(lambda h, p, m: h + p + m, st.sampled_from(HEADERS), st.sampled_from(PROGRAMS), messages)
@@ -121,3 +135,41 @@ def test_structured_data_survives_a_round_trip(data, message):
     assert event["unmapped"].get("structured_data", {}) == expected
     assert event["message"] == message
     assert "nonstandard_header" not in event["unmapped"].get("parse_warnings", [])
+
+
+def apache_escape(text):
+    """ap_escape_logitem in httpd's server/util.c."""
+    short = {8: "\\b", 9: "\\t", 10: "\\n", 11: "\\v", 13: "\\r", 34: '\\"', 92: "\\\\"}
+    return "".join(short.get(b) or (chr(b) if 32 <= b < 127 else f"\\x{b:02x}") for b in text.encode())
+
+
+def nginx_escape(text):
+    """ngx_http_log_escape in nginx's ngx_http_log_module.c."""
+    return "".join(chr(b) if 32 <= b < 127 and b not in b'"\\' else f"\\x{b:02X}" for b in text.encode())
+
+
+sent = st.lists(
+    st.sampled_from([" ", '"', "\\", '] "', " [25/Dec/2026:10:00:00 +0000]", ' "GET /x HTTP/1.1" 200 1', "-"])
+    | st.text(st.characters(exclude_categories=["Cs"]), max_size=5),
+    max_size=8,
+).map("".join)
+
+
+@given(sent, sent, sent, sent, st.sampled_from([apache_escape, nginx_escape]))
+def test_nothing_a_client_sends_moves_into_another_field(user, path, referrer, agent, escape):
+    name = escape(user) or '""'
+    text = f'203.0.113.9 - {name} [25/Dec/2026:10:00:00 +0000] "GET /{escape(path)} HTTP/1.1" 403 7 '
+    text += f'"{escape(referrer)}" "{escape(agent)}"'
+    event = ls.parse(text).to_dict()
+
+    def known(value):
+        return None if value == "-" else value
+
+    assert event["src_endpoint"] == {"ip": "203.0.113.9"}
+    assert event.get("actor", {}).get("user", {}).get("name") == known(user)
+    assert event["http_response"] == {"code": 403, "body_length": 7}
+    request = event["http_request"]
+    query = request["url"].get("query_string")
+    assert request["url"]["path"] + ("" if query is None else f"?{query}") == f"/{path}"
+    assert (request.get("referrer"), request.get("user_agent")) == (known(referrer), known(agent))
+    assert set(event["unmapped"]) <= {"parse_warnings"}
