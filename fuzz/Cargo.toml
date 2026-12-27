@@ -36,6 +36,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "cef"
+path = "fuzz_targets/cef.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "message"
 path = "fuzz_targets/message.rs"
 test = false
