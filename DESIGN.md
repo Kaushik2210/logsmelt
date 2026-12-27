@@ -1,6 +1,6 @@
 # Design: security logs to OCSF, Rust core, Python API
 
-Status: phases 1 (auth.log), 2 (syslog), 3 (nginx and Apache) and 4 (CEF) are built. Sections 1 to 6 are the plan from before phase 1, researched 2026-12-25.
+Status: phases 1 (auth.log), 2 (syslog), 3 (nginx and Apache), 4 (CEF) and 5 (LEEF) are built. Sections 1 to 6 are the plan from before phase 1, researched 2026-12-25.
 
 ## 1. Summary
 
@@ -270,14 +270,35 @@ Rules per vendor, or rules that users add, would give logins and alerts their ow
 - **Times:** all the formats in appendix A. Epoch values must be milliseconds as the standard says; seconds would give a date in 1970, so they are flagged as `unreadable_time` and the next time is used. American zone names have the meaning in RFC 2822. Others, such as IST, are ambiguous, so the zone counts as missing.
 - **Syslog formats hand CEF over**, as they do for sshd messages. If the CEF is broken, the line stays a Base Event flagged as `malformed_cef`.
 
+### Phase 5: LEEF
+
+IBM owns LEEF, but its site refuses automated access. I read the edition that Juniper publishes for JSA, its version of QRadar: [event components](https://www.juniper.net/documentation/us/en/software/jsa7.5.0/jsa-leef/topics/concept/jsa-leef-leef-event-components.html), [attributes](https://www.juniper.net/documentation/us/en/software/jsa7.5.0/jsa-leef/topics/concept/jsa-leef-predefined-leef-event-attributes.html), [dates](https://www.juniper.net/documentation/us/en/software/jsa7.5.0/jsa-leef/topics/concept/jsa-leef-custom-event-date-format.html) and [custom keys](https://www.juniper.net/documentation/us/en/software/jsa7.5.0/jsa-leef/topics/concept/concept-jsa-leef-custom-event-keys.html). It covers versions 1.0 and 2.0. I could not compare it with IBM's own text.
+
+**Which class.** The same rule as for CEF, in the same code: Network Activity for two addresses and a port or protocol, otherwise a Base Event. `isLoginEvent=true` does not make an Authentication event, because the guide only says that such an event is "related to" a login.
+
+| LEEF | Goes to |
+|---|---|
+| Vendor, product, version | `metadata.product` |
+| LEEF version | `metadata.log_version` |
+| Event ID | `metadata.event_code`, and `message`, since LEEF has no name for an event |
+| `sev` | `severity_id`, with CEF's bands: 1 to 3 Low, up to 6 Medium, up to 8 High, up to 10 Critical. The guide only says that 10 is the highest |
+| `devTime` with `devTimeFormat`, else the syslog time | `time` |
+| `usrName` | `actor.user.name` |
+| `src`, `srcPort`, `dst`, `dstPort`, `proto` | Endpoints and `connection_info`, for Network Activity only |
+| Every other key, plus `sev` and `devTimeFormat` | `unmapped.attributes`, under its own name |
+
+- **There are no escapes.** The guide tells senders to keep separators out of values. A part without a key can only belong to the value before it, so it is joined to that value and the event is flagged as `unclear_separator`. If a value holds a separator followed by `src=...`, no parser can tell. When the real `src` is there too, the key occurs twice and neither is used.
+- **rsyslog turns tabs into `#011`** [unless told otherwise](https://docs.rsyslog.com/doc/rainerscript/global.html), and tabs are what separates LEEF 1.0 attributes. If the line has no real tab, `#011` counts as one and the event is flagged as `unclear_separator`.
+- **Attributes separated by spaces are not split**, because values may hold spaces too. The event is flagged the same way.
+- **Dates use Java's [SimpleDateFormat](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/text/SimpleDateFormat.html) letters**, with English names. What would need a guess is flagged as `unreadable_time` instead: a 12-hour clock without AM or PM, week years, days of the year, or a one-letter number that runs into the next one (`dHHmmss`). Two differences from Java: `.SSSSSS` is read as microseconds, where Java would add up to 999,999 milliseconds, and an unquoted `T` is accepted. I compared the reader with Java 25 on 40,000 generated dates [run]. None came out differently. 261 were refused for a one-letter number, and 670 with a lower-case `z` for UTC were read although Java refuses them.
+- **`srcBytes` and `dstBytes` are not mapped.** The guide describes them as "from the event source" and "to the event destination", which is the same direction.
+- **The guide's RFC 5424 header stops after the host.** Such lines are read, for CEF too, and flagged as `nonstandard_header`.
+
 ### Later formats (confirmed again at the start of each phase)
 
 | Format | Default class | Notes |
 |---|---|---|
-| LEEF | Same rule as CEF | Also a wrapper, with its own key names |
 | CloudTrail | API Activity 6003 | `ConsoleLogin` to 3002, user changes to 3007, group changes to 3006 |
-
-**LEEF is a wrapper like CEF**, so I suggest the same rule: Base Event, or Network Activity for a clear connection.
 
 ## 8. Security
 
@@ -318,18 +339,18 @@ Phase 1 found two more ways in. A directory name containing ` ; USER=nobody ; CO
 
 | Risk | Response |
 |---|---|
-| Tenzir ships a small, embeddable, cross-platform library | Check again at the start of each phase. This is the biggest risk. Phase 4 check: not yet, 7.0.0 is still 133 to 178 MB with no Windows build |
+| Tenzir ships a small, embeddable, cross-platform library | Check again at the start of each phase. This is the biggest risk. Phase 5 check: not yet, 7.0.0 is still the newest, at 133 to 178 MB with no Windows build |
 | Nobody needs it | Show Phase 1 to a few SOC analysts before building Phase 2 |
 | Dict output is not much faster than Python | Measure it in Phase 1; recommend JSON lines or Arrow in the docs |
 | OCSF changes often | One pinned version, upgraded on purpose with a golden file diff |
 | sshd wording differs by version and distribution | Unknown wording becomes a Base Event, never a lost line |
-| LEEF spec could not be read | IBM's site refused automated access (403). We need a copy before Phase 5 |
+| LEEF was read from Juniper's edition | IBM's site refused automated access (403). Compare the two before relying on a detail |
 
 **Stop rule.** After Phase 1, stop or rethink if single-thread JSON lines output is less than **10 times** slogparse's OCSF speed on the same lines, or if any golden event fails schema validation. The 10x figure is my proposal.
 
 **Phase 1 result:** passed. JSON lines on one thread ran at 23 and 34 times slogparse's speed in two runs, and all golden events validate with no errors or warnings.
 
-**After Phase 4:** still passed. JSON lines on one thread ran at 25 (auth.log), 43 (RFC 3164), 24 (RFC 5424) and 25 (CEF) times slogparse's speed. slogparse cannot read access logs. All golden events validate.
+**After Phase 5:** still passed. JSON lines on one thread ran at 28 (auth.log), 38 (RFC 3164), 34 (RFC 5424), 13 (CEF) and 14 (LEEF) times slogparse's speed. slogparse cannot read access logs. All golden events validate. After Phase 4 I reported 25 times for CEF. That was too high, because slogparse ran unusually slowly in that session. The Phase 4 build and this one read CEF at the same speed when run in turns.
 
 **Phase 2 result:** the same test passes for both syslog formats, at 30 and 31 times. auth.log measured 18 times on the same day.
 
@@ -347,5 +368,6 @@ All three were approved as recommended: go ahead, `logsmelt`, infer and flag. Th
 - Syslog: [RFC 3164](https://www.rfc-editor.org/rfc/rfc3164.txt), [RFC 5424](https://www.rfc-editor.org/rfc/rfc5424.txt), [RFC 6587](https://www.rfc-editor.org/rfc/rfc6587.txt), [Debian 12 rsyslog timestamp change](https://www.debian.org/releases/bookworm/amd64/release-notes/ch-information.en.html)
 - Web logs: [Apache mod_log_config](https://httpd.apache.org/docs/2.4/mod/mod_log_config.html), [nginx log module](https://nginx.org/en/docs/http/ngx_http_log_module.html)
 - [CEF version 27](https://www.microfocus.com/documentation/arcsight/arcsight-smartconnectors-24.1/pdfdoc/cef-implementation-standard/cef-implementation-standard.pdf) (January 2024)
+- LEEF: Juniper's edition of the guide and Java's date letters, linked in section 7
 - CloudTrail: [record contents](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-event-reference-record-contents.html), [limits](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/WhatIsCloudTrail-Limits.html)
 - Tooling: [PyO3 parallelism](https://pyo3.rs/v0.30.1/parallelism.html), [PyO3 free-threading](https://pyo3.rs/v0.30.1/free-threading.html), [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz), [Rust Fuzz Book](https://rust-fuzz.github.io/book/cargo-fuzz/setup.html)
