@@ -1,6 +1,6 @@
 """Speed and peak memory against slogparse and a plain regex.
 
-    python bench/run.py [--format authlog|syslog3164|syslog5424|combined] [--slogparse DIR]
+    python bench/run.py [--format authlog|syslog3164|syslog5424|combined|cef] [--slogparse DIR]
 
 DIR is a checkout of https://github.com/cwccie/slogparse (it is not on PyPI).
 Each case runs in its own process, so peak memory belongs to that case. Every
@@ -70,7 +70,30 @@ def regex_dict_access(line):
     return fields
 
 
+CEF = re.compile(r"(?:<(\d+)>)?(.*?)CEF:(\d+)" + r"\|([^|\\]*(?:\\.[^|\\]*)*)" * 6 + r"\|(.*)")
+# The lookahead finds where the next key starts. No nesting, so no backtracking blow-up here.
+CEF_PAIR = re.compile(r"([\w.\-\[\]]+)=([^=\\]*(?:\\.[^=\\]*)*)(?= [\w.\-\[\]]+=|$)")
+CEF_ESCAPE = re.compile(r"\\([\\=nr])")
+
+
+def regex_dict_cef(line):
+    found = CEF.match(line)
+    if not found:
+        return None
+    names = ("priority", "syslog", "cef", "vendor", "product", "version", "id", "name", "severity", "extension")
+    fields = dict(zip(names, found.groups(), strict=True))
+    pairs = CEF_PAIR.findall(fields.pop("extension"))
+    fields.update((key, CEF_ESCAPE.sub(unescape, value) if "\\" in value else value) for key, value in pairs)
+    return fields
+
+
+def unescape(found):
+    return {"n": "\n", "r": "\r"}.get(found[1], found[1])
+
+
 def regex_dict(line):
+    if " CEF:" in line:
+        return regex_dict_cef(line)
     if line[0].isdigit():
         return regex_dict_access(line)
     if line.startswith("1 ", line.find(">") + 1):
@@ -184,7 +207,9 @@ def child(name, path, repeats):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--slogparse", type=Path)
-    parser.add_argument("--format", choices=("authlog", "syslog3164", "syslog5424", "combined"), default="authlog")
+    parser.add_argument(
+        "--format", choices=("authlog", "syslog3164", "syslog5424", "combined", "cef"), default="authlog"
+    )
     parser.add_argument("--lines", type=int, default=600_000, help="for logsmelt; slower tools get fewer")
     parser.add_argument("--child", nargs=3, help=argparse.SUPPRESS)
     args = parser.parse_args()

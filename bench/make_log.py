@@ -1,6 +1,6 @@
 """Writes a synthetic log. Same arguments, same bytes.
 
-python bench/make_log.py PATH COUNT [authlog|syslog3164|syslog5424|combined]
+python bench/make_log.py PATH COUNT [authlog|syslog3164|syslog5424|combined|cef]
 """
 
 import random
@@ -89,11 +89,35 @@ def combined(count: int):
         )
 
 
+def cef(count: int):
+    """A firewall that sends its events over syslog, with some logins and alerts."""
+    rng = random.Random(7)
+    for i in range(count):
+        ip, port = f"203.0.113.{rng.randrange(1, 255)}", rng.randrange(1024, 65536)
+        ends = f"src={ip} spt={port} dst=192.0.2.10"
+        rule = f"cs1Label=Rule Name cs1=edge policy {i % 90}"
+        url = f"request=https://shop.example/p?id\\={i % 999}"
+        kinds = [
+            (50, 100, "Connection denied", 5, f"{ends} dpt=22 proto=TCP act=deny deviceDirection=0 {rule}"),
+            (30, 101, "Connection allowed", 1, f"{ends} dpt=443 proto=TCP app=HTTPS act=allow in=512 out=9000 {rule}"),
+            (10, 200, "Admin login", 3, f"suser=CORP\\\\alice src={ip} outcome=success msg=Login to the console"),
+            (10, 300, "Malware site blocked", 8, f"{ends} dpt=443 act=blocked {url} cat=malware"),
+        ]
+        _, code, name, severity, extension = rng.choices(kinds, [weight for weight, *_ in kinds])[0]
+        seconds = i // 10
+        clock = f"{seconds // 3600 % 24:02}:{seconds // 60 % 60:02}:{seconds % 60:02}"
+        yield (
+            f"<134>Dec 24 {clock} fw1 CEF:0|Acme|Edge Firewall|7.2|{code}|{name}|{severity}|"
+            f"rt={1798070400000 + i * 100} dvchost=fw1 externalId={i} {extension}\n"
+        )
+
+
 FORMATS = {
     "authlog": authlog,
     "syslog3164": lambda count: syslog(count, new=False),
     "syslog5424": lambda count: syslog(count, new=True),
     "combined": combined,
+    "cef": cef,
 }
 
 
