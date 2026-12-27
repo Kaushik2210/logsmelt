@@ -1,6 +1,6 @@
 # Design: security logs to OCSF, Rust core, Python API
 
-Status: phases 1 (auth.log), 2 (syslog) and 3 (nginx and Apache) are built. Sections 1 to 6 are the plan from before phase 1, researched 2026-12-25.
+Status: phases 1 (auth.log), 2 (syslog), 3 (nginx and Apache) and 4 (CEF) are built. Sections 1 to 6 are the plan from before phase 1, researched 2026-12-25.
 
 ## 1. Summary
 
@@ -237,14 +237,47 @@ Both servers write the same fields, so there is one format, `combined`. It also 
 
 **ocsf-mapper has an nginx mapping, so I tested its pattern [run].** It does not match 13 of the 27 readable lines in our golden files, and its streaming function skips such lines without an error. Seven are httpd-only or Common Log Format, which it does not claim to read. The other six are lines nginx can write: TLS probes, empty requests, HTTP/0.9, extra fields, cut-off lines and any user name with a space. A client could use the last one to keep its requests out of the output.
 
+### Phase 4: CEF
+
+Read from [version 27](https://www.microfocus.com/documentation/arcsight/arcsight-smartconnectors-24.1/pdfdoc/cef-implementation-standard/cef-implementation-standard.pdf) of the standard (January 2024), the newest I could find. It covers CEF:0 and CEF:1. Any other version is an error.
+
+**Which class.** CEF is a wrapper: the same header carries firewall logs, logins and alerts, and no field says which. There is one rule:
+
+- **Network Activity (4001)** if the line names both ends (an address or host name each) and a port or IP protocol. The activity is 0 (Unknown), because CEF does not say whether the connection opened, closed or failed.
+- **Base Event (0)** for everything else. OCSF gives a Base Event no endpoints, so addresses stay in `unmapped.extension`.
+
+Rules per vendor, or rules that users add, would give logins and alerts their own class. Neither is built, because each needs that vendor's documentation or real samples.
+
+| CEF | Goes to |
+|---|---|
+| Vendor, product, version | `metadata.product` |
+| CEF version, message ID | `metadata.log_version`, `metadata.event_code` |
+| Name | `message` |
+| Severity | `severity_id`: Low, Medium, High and Very-High become Low, Medium, High and Critical. The original stays in `unmapped.severity` |
+| `rt`, else `end`, else `start`, else the syslog time | `time` |
+| `dvc`, `dvchost` | `device`; a different syslog host goes to `unmapped.syslog_host`, since it may be a relay |
+| `suser`, `suid` | `actor.user` |
+| `outcome`, `reason`, `cnt`, `externalId` | `status`, `status_detail`, `count`, `metadata.original_event_uid` |
+| `act` | `action_id` and `action`, for plain words such as `allow`, `deny` and `drop`; otherwise 99 with the word. The original stays in `unmapped`, because "drop" and "reject" both become Denied |
+| `src`, `shost`, `spt`, `dst`, `dhost`, `dpt`, `proto`, `app`, `deviceDirection` | Endpoints, `connection_info` and `app_protocol_name`, for Network Activity only |
+| Every other key | `unmapped.extension`, under its own name |
+
+- **`unmapped.extension` is an object of its own**, so a key called `parse_warnings` in the log cannot pose as one of our fields.
+- **Only a message that starts with `CEF:` is CEF.** Anyone can get that text into the middle of a log line, for example as an SSH user name. [Vector](https://github.com/vectordotdev/vrl/blob/main/src/stdlib/parse_cef.rs) skips everything before the first `CEF:` [src], so there such a line can become a forged event.
+- **A key that occurs twice is not trusted.** Both values are kept as a list, none is mapped, and the event is flagged as `ambiguous_fields`.
+- **An unescaped `=`** is accepted where it cannot start a key, as in `request=https://x/?a=1&b=2`, and flagged as `unescaped_equals`. It suggests a sender that does not escape, and then text in one value can pose as another field. No parser can undo that.
+- **`in` and `out` are not mapped.** The standard defines `in` as source to destination, which is OCSF's `bytes_out`. I expect many products to mean the opposite, so I left both as written instead of choosing.
+- **Times:** all the formats in appendix A. Epoch values must be milliseconds as the standard says; seconds would give a date in 1970, so they are flagged as `unreadable_time` and the next time is used. American zone names have the meaning in RFC 2822. Others, such as IST, are ambiguous, so the zone counts as missing.
+- **Syslog formats hand CEF over**, as they do for sshd messages. If the CEF is broken, the line stays a Base Event flagged as `malformed_cef`.
+
 ### Later formats (confirmed again at the start of each phase)
 
 | Format | Default class | Notes |
 |---|---|---|
-| CEF, LEEF | **Open question** | See below |
+| LEEF | Same rule as CEF | Also a wrapper, with its own key names |
 | CloudTrail | API Activity 6003 | `ConsoleLogin` to 3002, user changes to 3007, group changes to 3006 |
 
-**CEF and LEEF are wrappers, not event types.** A CEF line can be a firewall log, a login or an alert. slogparse and ocsf-mapper call everything a "finding", which is often wrong. I suggest Base Event by default, specific classes only through documented rules, and an option for users to add rules. We can settle this in Phase 4.
+**LEEF is a wrapper like CEF**, so I suggest the same rule: Base Event, or Network Activity for a clear connection.
 
 ## 8. Security
 
@@ -285,7 +318,7 @@ Phase 1 found two more ways in. A directory name containing ` ; USER=nobody ; CO
 
 | Risk | Response |
 |---|---|
-| Tenzir ships a small, embeddable, cross-platform library | Check again at the start of each phase. This is the biggest risk. Phase 3 check: not yet, 7.0.0 is still 133 to 178 MB with no Windows build |
+| Tenzir ships a small, embeddable, cross-platform library | Check again at the start of each phase. This is the biggest risk. Phase 4 check: not yet, 7.0.0 is still 133 to 178 MB with no Windows build |
 | Nobody needs it | Show Phase 1 to a few SOC analysts before building Phase 2 |
 | Dict output is not much faster than Python | Measure it in Phase 1; recommend JSON lines or Arrow in the docs |
 | OCSF changes often | One pinned version, upgraded on purpose with a golden file diff |
@@ -295,6 +328,8 @@ Phase 1 found two more ways in. A directory name containing ` ; USER=nobody ; CO
 **Stop rule.** After Phase 1, stop or rethink if single-thread JSON lines output is less than **10 times** slogparse's OCSF speed on the same lines, or if any golden event fails schema validation. The 10x figure is my proposal.
 
 **Phase 1 result:** passed. JSON lines on one thread ran at 23 and 34 times slogparse's speed in two runs, and all golden events validate with no errors or warnings.
+
+**After Phase 4:** still passed. JSON lines on one thread ran at 25 (auth.log), 43 (RFC 3164), 24 (RFC 5424) and 25 (CEF) times slogparse's speed. slogparse cannot read access logs. All golden events validate.
 
 **Phase 2 result:** the same test passes for both syslog formats, at 30 and 31 times. auth.log measured 18 times on the same day.
 

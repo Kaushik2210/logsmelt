@@ -2,7 +2,7 @@
 
 Turns security logs into [OCSF](https://schema.ocsf.io/1.10.0/) 1.10.0 events. The parser is written in Rust and used from Python. It assumes that whoever wrote the log may be attacking you.
 
-**Status: early.** It reads Linux `auth.log`, general syslog, and nginx and Apache access logs so far, and is not on PyPI yet.
+**Status: early.** It reads Linux `auth.log`, general syslog, nginx and Apache access logs, and CEF so far, and is not on PyPI yet.
 
 ## Quickstart
 
@@ -43,16 +43,16 @@ pl.concat(frames).filter(pl.col("status") == "Failure").group_by("src_ip").len()
 | Syslog RFC 3164, with or without the `<PRI>` prefix | `syslog3164` | Works |
 | Syslog RFC 5424, with structured data | `syslog5424` | Works |
 | nginx and Apache access logs: combined and common | `combined` | Works |
-| CEF | | Planned |
+| CEF, versions 0 and 1, with or without a syslog header | `cef` | Works |
 | LEEF | | Planned |
 | AWS CloudTrail | | Planned |
 
-The format is detected if you do not name it. A file may mix them: an sshd line gets the same event whichever header it has. RFC 5424 structured data ends up in `unmapped.structured_data`.
+The format is detected if you do not name it. A file may mix them: an sshd line gets the same event whichever header it has. RFC 5424 structured data ends up in `unmapped.structured_data`, and CEF keys without a place in OCSF in `unmapped.extension`.
 
 ## What happens to each line
 
-- **Understood:** an Authentication (3002), SSH Activity (4007) or HTTP Activity (4002) event.
-- **Valid header, unknown message:** a Base Event (0) holding the whole message.
+- **Understood:** an Authentication (3002), SSH Activity (4007), HTTP Activity (4002) or Network Activity (4001) event.
+- **Valid header, unknown message:** a Base Event (0) holding the whole message. This includes most CEF events that are not connections.
 - **Not readable:** an error with the line number, a reason and the raw line. The run continues.
 
 The original line is always kept in `raw_data`, and fields OCSF has no place for are in `unmapped`. With `format="auto"`, input that is not clearly a known format is reported as `unknown`.
@@ -65,6 +65,8 @@ An SSH client picks its own user name, and the name can contain spaces. Someone 
 
 Web clients choose the URL, the user name, the referrer and the user agent. nginx and Apache escape the quotes in them, and logsmelt relies on that to find where each field ends, then undoes the escapes. A user name is only what the client claimed: after a 401 it is marked `unverified_user`, but nginx also logs names it never checked.
 
+CEF is only recognised at the start of a message, so a user name like `CEF:0|...` cannot create an event. If a key occurs twice, neither value is used. `unescaped_equals` marks events from senders that may not escape their values; treat the fields of those with care.
+
 - No `unsafe` code and no regular expressions in the parser.
 - Line length (64 KiB), key-value fields per line (1,024) and decompressed size (8 GiB) are limited. Change them with `Limits`.
 - Control characters are escaped in JSON. Invalid UTF-8 is replaced in text, and the exact bytes are kept in `unmapped.raw_data_base64`.
@@ -75,26 +77,27 @@ Dicts and Arrow columns hold the original characters, so escape them before prin
 
 One laptop (Windows 11, Intel, 16 threads, Python 3.13), synthetic logs, lines per second, median of five runs (three for slogparse).
 
-| Case | auth.log | RFC 3164 | RFC 5424 | Peak memory |
-|---|--:|--:|--:|--:|
-| logsmelt, Arrow, all threads | 1,261,000 | 1,836,000 | 1,267,000 | 51 MB |
-| logsmelt, Arrow, 1 thread | 461,000 | 665,000 | 635,000 | 39 MB |
-| logsmelt, JSON lines, all threads | 533,000 | 844,000 | 722,000 | 55 MB |
-| logsmelt, JSON lines, 1 thread | 282,000 | 586,000 | 264,000 | 49 MB |
-| logsmelt, dicts | 88,000 | 186,000 | 117,000 | 85 MB |
-| Plain Python regex, dicts, not OCSF | 301,000 | 340,000 | 154,000 | 24 MB |
-| Plain Python regex, JSON lines, not OCSF | 116,000 | 135,000 | 79,000 | 24 MB |
-| [slogparse](https://github.com/cwccie/slogparse), OCSF JSON lines | 16,000 | 19,300 | 8,600 | 30 MB |
+| Case | auth.log | RFC 3164 | RFC 5424 | Access log | CEF | Peak memory |
+|---|--:|--:|--:|--:|--:|--:|
+| logsmelt, Arrow, all threads | 639,000 | 440,000 | 462,000 | 873,000 | 461,000 | 53 MB |
+| logsmelt, Arrow, 1 thread | 242,000 | 271,000 | 206,000 | 338,000 | 110,000 | 42 MB |
+| logsmelt, JSON lines, all threads | 311,000 | 464,000 | 258,000 | 287,000 | 186,000 | 57 MB |
+| logsmelt, JSON lines, 1 thread | 122,000 | 234,000 | 108,000 | 177,000 | 84,000 | 54 MB |
+| logsmelt, dicts | 40,000 | 54,000 | 58,000 | 56,000 | 31,000 | 90 MB |
+| Plain Python regex, dicts, not OCSF | 94,000 | 120,000 | 71,000 | 117,000 | 28,000 | 24 MB |
+| Plain Python regex, JSON lines, not OCSF | 37,000 | 37,000 | 31,000 | 36,000 | 17,000 | 24 MB |
+| [slogparse](https://github.com/cwccie/slogparse), OCSF JSON lines | 5,000 | 5,400 | 4,600 | cannot read it | 3,300 | 30 MB |
 
-JSON cases include writing the file. **Treat these as rough:** the laptop changes speed as it heats up, and the same case can differ by a factor of two between runs.
+JSON cases include writing the file. **Compare the rows, not the absolute numbers.** Other programs were running on the laptop. In an earlier, quieter session every tool, including slogparse, ran two to three times as fast in most cases.
 
 **Where logsmelt loses:**
 
-- **Dicts are slower than a plain regex**, by 1.3 to 3.4 times. The regex fills about ten fields and logsmelt builds a full nested event, but if ten fields are all you need, the regex is faster. Prefer Arrow or JSON lines for large files.
+- **Dicts are slower than a plain regex**, by 1.2 to 2.4 times, except for CEF, where the two are about equal. The regex fills about ten fields and logsmelt builds a full nested event, but if ten fields are all you need, the regex is faster. Prefer Arrow or JSON lines for large files.
 - **It uses more memory** than both, though the amount does not grow with the file.
-- **JSON gains only 1.4 to 2.7 times from 16 threads**, because joining and writing the output is done by one.
+- **JSON gains only 1.6 to 2.5 times from 16 threads**, because joining and writing the output is done by one.
+- **Each new format costs a little.** auth.log is roughly 5 to 10% slower than when it was the only format.
 
-Run it yourself: `python bench/run.py --format syslog5424 --slogparse PATH_TO_CHECKOUT` (needs `psutil` on Windows).
+Run it yourself: `python bench/run.py --format cef --slogparse PATH_TO_CHECKOUT` (needs `psutil` on Windows).
 
 ## Limitations
 
@@ -107,8 +110,10 @@ Run it yourself: `python bench/run.py --format syslog5424 --slogparse PATH_TO_CH
 - **Access logs must use the default escaping.** With nginx's `escape=none`, or httpd before 2.0.46, a client can forge fields and no parser can tell.
 - **Custom access log formats are not supported.** Fields after the user agent are kept as text in `unmapped.extra_fields`, so nginx's common `$http_x_forwarded_for` is not used as an address. Formats that start with the server name (`vhost_combined`) are not detected; if you name the format, the client is left in `unmapped.client_fields`.
 - **Access logs sent through syslog** become Base Events, with the access line as the message.
+- **CEF does not say what kind of event it holds.** Only clear connections get a class of their own (Network Activity). Logins, alerts and the rest become Base Events, with addresses and most other keys in `unmapped.extension`. There are no rules for single vendors.
+- **CEF byte counts (`in`, `out`) are not mapped**, because it is unclear which direction each product means. Custom fields keep their CEF names: `cs1Label` and `cs1` are not joined.
 - **`su` from the shadow package** is recognised only through its PAM lines.
-- **Severity is 0 (Unknown)** unless the line starts with a syslog priority. logsmelt does not score events.
+- **Severity is 0 (Unknown)** unless the line gives one: a syslog priority or a CEF severity. logsmelt does not score events.
 - **Forking after using threads can hang.** With `multiprocessing`, use the `spawn` start method.
 - **Free-threaded Python** is not supported.
 - Two indirect dependencies of the Arrow library, `chrono` and `chrono-tz`, are flagged as unmaintained. Neither has a known vulnerability.
@@ -119,7 +124,7 @@ Run it yourself: `python bench/run.py --format syslog5424 --slogparse PATH_TO_CH
 $ pip install . --group dev
 $ cargo test -p logsmelt-core
 $ python -m pytest
-$ cargo +nightly fuzz run forged_address    # Linux; also: line, syslog5424, combined, message, reader
+$ cargo +nightly fuzz run forged_address    # Linux; also: line, syslog5424, combined, cef, message, reader
 ```
 
 Golden events are checked with [ocsf-toolkit](https://github.com/ocsf/ocsf-toolkit/releases/tag/v0.9.0). Put it on your `PATH` or set `OCSF_TOOLKIT`; without it that test is skipped. After an intended change in output, run `python tests/test_golden.py` and review the diff.
