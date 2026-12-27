@@ -1,6 +1,6 @@
 """Speed and peak memory against slogparse and a plain regex.
 
-    python bench/run.py [--format authlog|syslog3164|syslog5424|combined|cef] [--slogparse DIR]
+    python bench/run.py [--format authlog|syslog3164|syslog5424|combined|cef|leef] [--slogparse DIR]
 
 DIR is a checkout of https://github.com/cwccie/slogparse (it is not on PyPI).
 Each case runs in its own process, so peak memory belongs to that case. Every
@@ -87,11 +87,27 @@ def regex_dict_cef(line):
     return fields
 
 
+LEEF = re.compile(r"(?:<(\d+)>)?(.*?)LEEF:(1\.0)" + r"\|([^|]*)" * 4 + r"\|(.*)")
+LEEF_PAIR = re.compile(r"([^\t=]+)=([^\t]*)")
+
+
+def regex_dict_leef(line):
+    found = LEEF.match(line)
+    if not found:
+        return None
+    names = ("priority", "syslog", "leef", "vendor", "product", "version", "id", "attributes")
+    fields = dict(zip(names, found.groups(), strict=True))
+    fields.update(LEEF_PAIR.findall(fields.pop("attributes")))
+    return fields
+
+
 def unescape(found):
     return {"n": "\n", "r": "\r"}.get(found[1], found[1])
 
 
 def regex_dict(line):
+    if " LEEF:" in line:
+        return regex_dict_leef(line)
     if " CEF:" in line:
         return regex_dict_cef(line)
     if line[0].isdigit():
@@ -208,7 +224,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--slogparse", type=Path)
     parser.add_argument(
-        "--format", choices=("authlog", "syslog3164", "syslog5424", "combined", "cef"), default="authlog"
+        "--format", choices=("authlog", "syslog3164", "syslog5424", "combined", "cef", "leef"), default="authlog"
     )
     parser.add_argument("--lines", type=int, default=600_000, help="for logsmelt; slower tools get fewer")
     parser.add_argument("--child", nargs=3, help=argparse.SUPPRESS)
