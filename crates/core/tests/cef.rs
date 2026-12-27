@@ -228,6 +228,14 @@ fn syslog_headers() {
     assert_eq!((&e["unmapped"]["procid"], &e["unmapped"]["msgid"]), (&json!("p1"), &json!("m1")));
 }
 
+/// An RFC 5424 header that stops after the host, as IBM's guide for LEEF writes it.
+#[test]
+fn a_shortened_rfc5424_header() {
+    let e = parsed("<134>1 2026-12-25T10:00:00Z fw1 CEF:0|a|b|1|2|n|3|k=v");
+    assert_eq!((&e["device"]["hostname"], &e["unmapped"]["extension"]), (&json!("fw1"), &json!({"k": "v"})));
+    assert_eq!(warnings(&e), json!(["nonstandard_header"]));
+}
+
 /// Only a message that starts with CEF is CEF. Anyone can get this text into a log.
 #[test]
 fn cef_inside_another_message_is_only_text() {

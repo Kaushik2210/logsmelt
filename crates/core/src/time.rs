@@ -62,7 +62,11 @@ pub struct EventTime<'a> {
     pub inferred: Inferred,
 }
 
-impl EventTime<'_> {
+impl<'a> EventTime<'a> {
+    pub fn epoch(epoch_ms: i64, original: &'a str) -> Self {
+        Self { epoch_ms, offset_minutes: None, original: Some(original), inferred: Inferred::default() }
+    }
+
     /// For lines that say nothing about when they were written.
     pub fn missing(options: &Options) -> Self {
         let inferred = Inferred { time: true, ..Inferred::default() };
@@ -171,6 +175,85 @@ impl<'a> Stamp<'a> {
             minute,
             second,
             nanos: fraction_nanos(fraction)?,
+            offset,
+        })
+    }
+
+    /// Reads `original` by a pattern in the letters of Java's SimpleDateFormat, with
+    /// English names. Patterns that leave a doubt give None: a 12 hour clock without
+    /// AM or PM, or letters for weeks and days of the year.
+    pub fn java(original: &'a str, pattern: &str, options: &Options) -> Option<Self> {
+        let (mut year, mut month, mut day, mut hour, mut minute) = (None, None, None, None, None);
+        let (mut second, mut nanos, mut offset) = (0, 0, None);
+        let (mut half_day, mut afternoon) = (false, None);
+        let (mut rest, mut pattern) = (original, pattern);
+        while let Some(letter) = pattern.chars().next() {
+            if let Some(quoted) = pattern.strip_prefix('\'') {
+                // Two quotes in a row stand for one.
+                let (literal, after) = quoted.split_once('\'')?;
+                rest = rest.strip_prefix(if literal.is_empty() { "'" } else { literal })?;
+                pattern = after;
+                continue;
+            }
+            // Java refuses a T without quotes, but the letter has no other meaning.
+            if !letter.is_ascii_alphabetic() || letter == 'T' {
+                rest = rest.strip_prefix(letter)?;
+                pattern = pattern.strip_prefix(letter)?;
+                continue;
+            }
+            let after = pattern.trim_start_matches(letter);
+            let count = pattern.len().checked_sub(after.len())?;
+            let is_text = is_text_field(letter, count);
+            let next = after.chars().next();
+            let next_count = after.len().checked_sub(after.trim_start_matches(|c| Some(c) == next).len())?;
+            // Numbers may have any length unless the next one follows at once.
+            let touches = !is_text && next.is_some_and(|c| "yMLdHhKkmsS".contains(c) && !is_text_field(c, next_count));
+            pattern = after;
+            rest = rest.trim_start_matches([' ', '\t']);
+            let end = match letter {
+                _ if touches => count,
+                'z' | 'Z' | 'X' => run(rest, |b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b':')),
+                _ if is_text => run(rest, |b| b.is_ascii_alphabetic()),
+                _ => run(rest, |b| b.is_ascii_digit()),
+            };
+            let (value, tail) = rest.split_at_checked(end).filter(|(value, _)| !value.is_empty())?;
+            rest = tail;
+            match letter {
+                'M' | 'L' if is_text => month = Some(position(&MONTHS, value)?.checked_add(1)?),
+                'E' => _ = position(&DAYS, value)?,
+                'a' => afternoon = Some(position(&["AM", "PM"], value)? == 1),
+                'z' | 'Z' | 'X' => offset = java_zone(value)?,
+                'S' => nanos = fraction_nanos(value)?,
+                _ => {
+                    let number = digits(value.as_bytes())?;
+                    match letter {
+                        'y' => year = Some(java_year(number, value.len(), count, options)?),
+                        'M' | 'L' => month = Some(number.try_into().ok()?),
+                        'd' => day = Some(number.try_into().ok()?),
+                        'H' if number <= 23 => hour = Some(number),
+                        'k' if (1..=24).contains(&number) => hour = number.checked_rem(24),
+                        'h' if (1..=12).contains(&number) => (hour, half_day) = (number.checked_rem(12), true),
+                        'K' if number <= 11 => (hour, half_day) = (Some(number), true),
+                        'm' if number <= 59 => minute = Some(number),
+                        's' if number <= 60 => second = number,
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        let mut hour = hour?;
+        if half_day && afternoon? {
+            hour = hour.checked_add(12)?;
+        }
+        rest.is_empty().then_some(Self {
+            original,
+            year,
+            month: month?,
+            day: day?,
+            hour: hour.try_into().ok()?,
+            minute: minute?.try_into().ok()?,
+            second: second.try_into().ok()?,
+            nanos,
             offset,
         })
     }
@@ -348,6 +431,64 @@ fn offset(text: &str) -> Option<Offset> {
         b'-' => Offset::from_seconds(seconds.checked_neg()?).ok(),
         _ => None,
     }
+}
+
+/// `+05`, as Java's X may write it.
+fn java_zone(text: &str) -> Option<Option<Offset>> {
+    match text.as_bytes() {
+        [b'+' | b'-', _, _] => offset(&format!("{text}00")).map(Some),
+        _ => named_zone(text),
+    }
+}
+
+/// Two digits for `y` or `yy` mean a year from 80 years back to 20 years ahead.
+fn java_year(number: i32, digits: usize, count: usize, options: &Options) -> Option<i16> {
+    if count > 2 || digits != 2 {
+        return (digits == 4).then(|| number.try_into().ok())?;
+    }
+    let now: i32 = Offset::UTC.to_datetime(Timestamp::from_millisecond(options.reference_ms).ok()?).year().into();
+    let year = now.checked_sub(now.checked_rem(100)?)?.checked_add(number)?;
+    let ahead = year.checked_sub(now)?;
+    let century = if ahead > 20 {
+        -100
+    } else if ahead <= -80 {
+        100
+    } else {
+        0
+    };
+    year.checked_add(century)?.try_into().ok()
+}
+
+fn is_text_field(letter: char, count: usize) -> bool {
+    matches!(letter, 'E' | 'a' | 'z' | 'Z' | 'X') || (matches!(letter, 'M' | 'L') && count >= 3)
+}
+
+fn run(text: &str, accept: impl Fn(u8) -> bool) -> usize {
+    text.bytes().take_while(|b| accept(*b)).count()
+}
+
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+
+/// The place of a name in `names`, in full or as its first three letters, in any case.
+fn position(names: &[&str], text: &str) -> Option<i8> {
+    let is = |name: &&str| {
+        name.eq_ignore_ascii_case(text) || name.get(..3).is_some_and(|short| short.eq_ignore_ascii_case(text))
+    };
+    names.iter().position(is)?.try_into().ok()
 }
 
 fn month(name: &[u8]) -> Option<i8> {

@@ -4,6 +4,7 @@ use crate::header::{Header, priority};
 use crate::scan::is_number;
 use crate::sink::{Key, Sink};
 use crate::time::Stamp;
+use crate::wrapped;
 use std::borrow::Cow;
 
 pub struct Message<'a> {
@@ -32,12 +33,11 @@ pub fn parse(text: &str, max_fields: usize) -> Result<Message<'_>, Reason> {
     // Section 6 gives each field's longest length.
     let (time, rest) = field(rest, usize::MAX, &mut nonstandard)?;
     let (host, rest) = field(rest, 255, &mut nonstandard)?;
-    let (program, rest) = field(rest, 48, &mut nonstandard)?;
-    let (process, rest) = field(rest, 128, &mut nonstandard)?;
-    let (msgid, rest) = field(rest, 32, &mut nonstandard)?;
-    if rest.is_empty() {
-        return Err(Reason::MissingHeader);
-    }
+    // IBM's guide for LEEF leaves out everything between the host and the message.
+    let is_short = wrapped::starts(rest).is_some();
+    nonstandard |= is_short;
+    let (program, process, msgid, rest) =
+        if is_short { (None, None, None, rest) } else { sender(rest, &mut nonstandard)? };
     let stamp = match time {
         None => None,
         Some(time) => match Stamp::take(time) {
@@ -48,6 +48,7 @@ pub fn parse(text: &str, max_fields: usize) -> Result<Message<'_>, Reason> {
     nonstandard |= stamp.as_ref().is_some_and(|stamp| !stamp.is_rfc5424());
 
     let (data, message, malformed_data) = match StructuredData::take(rest, max_fields) {
+        _ if is_short => (StructuredData::default(), rest, false),
         Ok((data, message)) => (data, message, false),
         Err(Bad::TooManyFields) => return Err(Reason::TooManyFields),
         Err(Bad::Malformed) => (StructuredData::default(), rest, true),
@@ -70,6 +71,16 @@ pub fn parse(text: &str, max_fields: usize) -> Result<Message<'_>, Reason> {
         malformed_data,
         nonstandard,
     })
+}
+
+type Text<'a> = Option<&'a str>;
+
+/// APP-NAME, PROCID, MSGID and what follows them, which may not be empty.
+fn sender<'a>(rest: &'a str, nonstandard: &mut bool) -> Result<(Text<'a>, Text<'a>, Text<'a>, &'a str), Reason> {
+    let (program, rest) = field(rest, 48, nonstandard)?;
+    let (process, rest) = field(rest, 128, nonstandard)?;
+    let (msgid, rest) = field(rest, 32, nonstandard)?;
+    if rest.is_empty() { Err(Reason::MissingHeader) } else { Ok((program, process, msgid, rest)) }
 }
 
 /// One header field and the space after it. "-" means there is no value.

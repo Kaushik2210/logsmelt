@@ -1,11 +1,12 @@
-use crate::cef::Cef;
 use crate::combined::{Http, Url};
+use crate::header::Header;
 use crate::json::JsonSink;
 use crate::line::Line;
 use crate::rfc5424::StructuredData;
 use crate::scan::is_ip;
 use crate::sink::Sink;
 use crate::time::EventTime;
+use crate::wrapped::Wrapped;
 
 pub const OCSF_VERSION: &str = "1.10.0";
 
@@ -135,6 +136,10 @@ pub struct Warnings {
     pub unreadable_time: bool,
     /// The message starts like CEF but could not be read as that.
     pub malformed_cef: bool,
+    pub malformed_leef: bool,
+    /// LEEF attributes were not separated as the format says, so where one ends is
+    /// not certain.
+    pub unclear_separator: bool,
 }
 
 impl Warnings {
@@ -150,6 +155,8 @@ impl Warnings {
             self.unescaped_equals.then_some("unescaped_equals"),
             self.unreadable_time.then_some("unreadable_time"),
             self.malformed_cef.then_some("malformed_cef"),
+            self.malformed_leef.then_some("malformed_leef"),
+            self.unclear_separator.then_some("unclear_separator"),
         ]
         .into_iter()
         .flatten()
@@ -194,10 +201,11 @@ pub struct Event<'a> {
     /// Fields that have no place in the OCSF class.
     pub extra: Vec<(&'static str, &'a str)>,
     pub structured_data: StructuredData<'a>,
-    /// Version of the syslog protocol or of CEF, if the line says so.
+    /// Version of the syslog protocol, CEF or LEEF, if the line says so.
     pub log_version: Option<&'a str>,
     pub http: Option<Box<Http<'a>>>,
-    pub cef: Option<Box<Cef<'a>>>,
+    /// What the product said, for CEF and LEEF.
+    pub wrapped: Option<Box<Wrapped<'a>>>,
     pub warnings: Warnings,
 }
 
@@ -236,7 +244,7 @@ impl<'a> Event<'a> {
             structured_data: StructuredData::default(),
             log_version: None,
             http: None,
-            cef: None,
+            wrapped: None,
             warnings: Warnings {
                 invalid_utf8: line.invalid_bytes().is_some(),
                 control_characters: has_control(line.text()),
@@ -245,31 +253,43 @@ impl<'a> Event<'a> {
         }
     }
 
+    /// Everything but the time and the message.
+    pub(crate) fn take_header(&mut self, header: &Header<'a>) {
+        self.facility = header.priority.map(|priority| priority >> 3);
+        self.host = header.host;
+        self.program = header.program;
+        self.pid = header.pid;
+    }
+
     pub fn actor(&self) -> User<'_> {
-        match (&self.http, &self.cef) {
+        match (&self.http, &self.wrapped) {
             (Some(http), _) => http.user(),
-            (_, Some(cef)) => cef.user(),
+            (_, Some(wrapped)) => wrapped.user(),
             _ => self.actor,
         }
     }
 
     pub fn code(&self) -> Option<&str> {
-        match &self.cef {
-            Some(cef) => (!cef.class_id.is_empty()).then_some(cef.class_id.as_ref()),
+        match &self.wrapped {
+            Some(wrapped) => (!wrapped.event_id.is_empty()).then_some(wrapped.event_id.as_ref()),
             None => Some(self.code),
         }
     }
 
     pub fn product(&self) -> &str {
-        self.cef.as_ref().map_or(self.product, |cef| if cef.product.is_empty() { "unknown" } else { &cef.product })
+        match &self.wrapped {
+            Some(wrapped) if wrapped.product.is_empty() => "unknown",
+            Some(wrapped) => &wrapped.product,
+            None => self.product,
+        }
     }
 
     pub fn message(&self) -> &str {
-        self.cef.as_ref().map_or(self.message, |cef| cef.name.as_ref())
+        self.wrapped.as_ref().map_or(self.message, |wrapped| wrapped.name.as_ref())
     }
 
     pub fn status_detail(&self) -> Option<&str> {
-        self.cef.as_ref().map_or(self.status_detail, |cef| cef.reason.as_deref())
+        self.wrapped.as_ref().map_or(self.status_detail, |wrapped| wrapped.reason.as_deref())
     }
 
     /// Only for activities without a number in OCSF.
@@ -278,11 +298,11 @@ impl<'a> Event<'a> {
     }
 
     fn log_format(&self) -> &'static str {
-        match &self.http {
-            _ if self.cef.is_some() => "cef",
-            None => "syslog",
-            Some(http) if http.common => "common",
-            Some(_) => "combined",
+        match (&self.http, &self.wrapped) {
+            (_, Some(wrapped)) => wrapped.format,
+            (None, _) => "syslog",
+            (Some(http), _) if http.common => "common",
+            _ => "combined",
         }
     }
 
@@ -388,8 +408,8 @@ impl<'a> Event<'a> {
         if let Some(http) = &self.http {
             http.write(sink)?;
         }
-        if let Some(cef) = &self.cef {
-            cef.write(sink)?;
+        if let Some(wrapped) = &self.wrapped {
+            wrapped.write(sink)?;
         }
         sink.text("raw_data", self.raw)?;
         sink.begin("unmapped")?;
@@ -402,15 +422,15 @@ impl<'a> Event<'a> {
         sink.text("version", OCSF_VERSION)?;
         // The profiles that `device` and `actor`, and `action`, belong to.
         let host = !self.device().is_empty() || self.actor() != User::default();
-        let control = self.cef.as_ref().is_some_and(|cef| cef.action().is_some());
+        let control = self.wrapped.as_ref().is_some_and(|wrapped| wrapped.action().is_some());
         if host || control {
             let names = [host.then_some("host"), control.then_some("security_control")];
             sink.list("profiles", &mut names.into_iter().flatten())?;
         }
         sink.begin("product")?;
         sink.text("name", self.product())?;
-        if let Some(cef) = &self.cef {
-            cef.write_product(sink)?;
+        if let Some(wrapped) = &self.wrapped {
+            wrapped.write_product(sink)?;
         }
         sink.end()?;
         optional(sink, "event_code", self.code())?;
@@ -422,8 +442,8 @@ impl<'a> Event<'a> {
             sink.text("log_facility", name)?;
         }
         optional(sink, "original_time", self.time.original)?;
-        if let Some(cef) = &self.cef {
-            cef.write_metadata(sink)?;
+        if let Some(wrapped) = &self.wrapped {
+            wrapped.write_metadata(sink)?;
         }
         sink.end()
     }
@@ -433,8 +453,8 @@ impl<'a> Event<'a> {
         for (key, value) in &self.extra {
             sink.text(*key, value)?;
         }
-        if let Some(cef) = &self.cef {
-            cef.write_unmapped(sink)?;
+        if let Some(wrapped) = &self.wrapped {
+            wrapped.write_unmapped(sink)?;
         }
         if !self.structured_data.is_empty() {
             sink.begin("structured_data")?;

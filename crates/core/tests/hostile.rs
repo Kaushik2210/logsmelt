@@ -209,3 +209,56 @@ fn every_prefix_of_a_cef_line_is_handled() {
         }
     }
 }
+
+#[test]
+fn leef_takes_linear_time() {
+    let head = "LEEF:1.0|a|b|1|id|";
+    let shapes = [
+        ("LEEF:1.0|", "x"),
+        ("LEEF:1.0|a|b|1|", "LEEF:1.0|"),
+        ("Dec 25 10:00:00 h LEEF:1.0|", "x:"),
+        ("LEEF:2.0|a|b|1|id|", "x"),
+        ("LEEF:2.0|a|b|1|id|", "|"),
+        ("LEEF:2.0|a|b|1|id|=|", "a="),
+        (head, "\t"),
+        (head, "a\t"),
+        (head, "a=1\t"),
+        (head, "="),
+        (head, "#011"),
+        (head, "a=#011"),
+        (head, "a= b"),
+        (&format!("{head}devTime=x\tdevTimeFormat="), "y"),
+        (&format!("{head}devTime=x\tdevTimeFormat="), "''"),
+        (&format!("{head}devTimeFormat=yyyy\tdevTime="), "1"),
+        (&format!("{head}devTimeFormat=z\tdevTime="), "a"),
+    ];
+    for (start, unit) in shapes {
+        let line = |repeats| format!("{start}{}", unit.repeat(repeats));
+        assert_linear(line, &Options { format: Some(Format::Leef), max_fields: usize::MAX, ..options() });
+    }
+    // A pattern that keeps matching, so that all of it is read.
+    for (unit, text) in [("d ", "1 "), ("dMMM", "1Jan"), ("''", "'"), ("' '", " "), ("s.", "1."), ("dd", "11")] {
+        let line = |n| format!("{head}devTime={}\tdevTimeFormat={}", text.repeat(n / 2), unit.repeat(n / 2));
+        assert_linear(line, &Options { format: Some(Format::Leef), ..options() });
+    }
+}
+
+#[test]
+fn every_prefix_of_a_leef_line_is_handled() {
+    let head = "<134>Dec 25 10:00:00 h\u{e9} ";
+    for body in [
+        "LEEF:2.0|\u{e9}|b|1|id|xa6|src=1.1.1.1\u{a6}dst=::1\u{a6}dstPort=1\u{a6}\u{e9}=1\u{a6}\u{e9}\u{a6}devTimeFormat=d MMM yy hh:mm a 'o''' X\u{a6}devTime=25 Dec 26 10:00 AM o' +01:00",
+        "LEEF:1.0|\u{e9}|b|1|id|src=1.1.1.1#011dst=::1#011\u{e9}=1#011devTime=1798192800",
+        "LEEF:2.0|\u{e9}|b|1|id|\u{20ac}|a=\u{e9}\u{20ac}\u{20ac}\u{e9}=",
+    ] {
+        let line = format!("{head}{body}").into_bytes();
+        for end in 0..=line.len() {
+            for start in [0, head.len()] {
+                for format in [None, Some(Format::Leef), Some(Format::Syslog3164)] {
+                    let text = line.get(start..end).unwrap_or_default();
+                    let _ = parse_line(&Line::new(text), &Options { format, ..options() });
+                }
+            }
+        }
+    }
+}

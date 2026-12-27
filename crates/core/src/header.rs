@@ -1,9 +1,9 @@
 //! The part of a syslog file line before the message.
 use crate::Options;
 use crate::Reason;
-use crate::cef;
 use crate::scan::{is_host_name, is_ip, is_number, token};
 use crate::time::{EventTime, Stamp};
+use crate::wrapped;
 
 #[derive(Debug, Default)]
 pub struct Header<'a> {
@@ -36,8 +36,8 @@ pub fn parse(text: &str) -> Option<Header<'_>> {
     let (stamp, rest) = Stamp::take(rest)?;
     let stamp = Some(stamp);
     let rest = rest.strip_prefix(' ')?;
-    // CEF is a message without a tag, though its first word may look like one.
-    if cef::starts(rest) {
+    // CEF and LEEF are messages without a tag, though their first word may look like one.
+    if wrapped::starts(rest).is_some() {
         return Some(Header { priority, stamp, message: rest, ..Header::default() });
     }
     let (first, after) = token(rest);
@@ -48,7 +48,7 @@ pub fn parse(text: &str) -> Option<Header<'_>> {
     if let Some((program, pid)) = tag(first) {
         return Some(Header { priority, stamp, host: None, program: Some(program), pid, message: after });
     }
-    if cef::starts(after) {
+    if wrapped::starts(after).is_some() {
         return Some(Header { priority, stamp, host: Some(first), message: after, ..Header::default() });
     }
     let (second, message) = token(after);

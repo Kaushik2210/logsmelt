@@ -22,16 +22,17 @@ mod error;
 mod event;
 mod header;
 mod json;
+mod leef;
 mod line;
 mod reader;
 mod rfc5424;
 mod scan;
 mod sink;
 mod time;
+mod wrapped;
 
 use time::Stamp;
 
-pub use cef::Cef;
 pub use combined::{Http, Url};
 pub use error::{ParseError, Reason};
 pub use event::{Class, Endpoint, Event, OCSF_VERSION, Status, User, Warnings};
@@ -41,6 +42,7 @@ pub use reader::{Limits, RawBatch, RawLine, Reader, Stop};
 pub use rfc5424::StructuredData;
 pub use sink::{Key, Sink};
 pub use time::{EventTime, Inferred, Zone};
+pub use wrapped::Wrapped;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -51,11 +53,13 @@ pub enum Format {
     Combined,
     /// ArcSight Common Event Format, with or without a syslog header.
     Cef,
+    /// IBM Log Event Extended Format, with or without a syslog header.
+    Leef,
 }
 
 impl Format {
-    pub const ALL: [Format; 5] =
-        [Format::AuthLog, Format::Syslog3164, Format::Syslog5424, Format::Combined, Format::Cef];
+    pub const ALL: [Format; 6] =
+        [Format::AuthLog, Format::Syslog3164, Format::Syslog5424, Format::Combined, Format::Cef, Format::Leef];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -64,6 +68,7 @@ impl Format {
             Format::Syslog5424 => "syslog5424",
             Format::Combined => "combined",
             Format::Cef => "cef",
+            Format::Leef => "leef",
         }
     }
 
@@ -113,8 +118,8 @@ pub enum Outcome<'a> {
 /// Returns the format only when the line's structure identifies it.
 pub fn detect(line: &Line<'_>) -> Option<Format> {
     let text = line.text();
-    if is_cef(text) {
-        return Some(Format::Cef);
+    if let Some(format) = wrapped_format(text) {
+        return Some(format);
     }
     if let Some(header) = header::parse(text) {
         return if authlog::recognises(&header) {
@@ -129,16 +134,17 @@ pub fn detect(line: &Line<'_>) -> Option<Format> {
     combined::parse(text).is_ok_and(|access| access.is_clear()).then_some(Format::Combined)
 }
 
-/// A complete CEF event, alone or as the message of a syslog line.
-fn is_cef(text: &str) -> bool {
-    let complete = |message| cef::starts(message) && cef::parse(message, usize::MAX).is_ok();
-    // Most lines hold no CEF at all, and this is quick to see.
-    text.contains("CEF:")
-        && (complete(text)
-            || rfc5424::parse(text, usize::MAX).is_ok_and(|parsed| complete(parsed.header.message))
-            || header::parse(text)
-                .or_else(|| header::content_only(text))
-                .is_some_and(|header| complete(header.message)))
+/// The format of a complete CEF or LEEF event, alone or as the message of a syslog line.
+fn wrapped_format(text: &str) -> Option<Format> {
+    // Most lines hold neither, and this is quick to see. Both start with it.
+    if !text.contains("EF:") {
+        return None;
+    }
+    let complete =
+        |message| wrapped::starts(message).filter(|format| wrapped::failure(*format, message, usize::MAX).is_none());
+    complete(text)
+        .or_else(|| complete(rfc5424::parse(text, usize::MAX).ok()?.header.message))
+        .or_else(|| complete(header::parse(text).or_else(|| header::content_only(text))?.message))
 }
 
 /// The header is enough: the structured data may be cut off (RFC 5424 section 6.1).
@@ -152,7 +158,7 @@ pub fn has_structure(line: &Line<'_>, format: Format) -> bool {
         Format::AuthLog | Format::Syslog3164 => header::parse(line.text()).is_some(),
         Format::Syslog5424 => is_rfc5424(line.text()),
         Format::Combined => combined::parse(line.text()).is_ok(),
-        Format::Cef => is_cef(line.text()),
+        Format::Cef | Format::Leef => wrapped_format(line.text()) == Some(format),
     }
 }
 
@@ -220,33 +226,34 @@ fn parse_as<'a>(format: Format, line: &'a Line<'a>, options: &Options) -> Result
             let time = access.time(options).ok_or(Reason::BadTimestamp)?;
             Ok(access.event(line, time))
         }
-        Format::Cef => {
-            if text.starts_with("CEF:") {
-                let header = header::Header { message: text, ..Default::default() };
-                return Ok(cef::parse(text, options.max_fields)?.event(line, &header, options));
+        Format::Cef | Format::Leef => {
+            let prefix = if format == Format::Cef { "CEF:" } else { "LEEF:" };
+            if text.starts_with(prefix) {
+                return wrapped::parse(format, text, line, &header::Header::default(), options);
             }
-            let format = if is_rfc5424(text) { Format::Syslog5424 } else { Format::Syslog3164 };
-            let event = parse_as(format, line, options)?;
-            if event.cef.is_some() {
+            let syslog = if is_rfc5424(text) { Format::Syslog5424 } else { Format::Syslog3164 };
+            let event = parse_as(syslog, line, options)?;
+            if event.wrapped.as_ref().is_some_and(|wrapped| wrapped.format == format.name()) {
                 return Ok(event);
             }
             // Read it again to say what is wrong with it.
-            Err(cef::parse(event.message, options.max_fields).err().unwrap_or(Reason::MissingHeader))
+            Err(wrapped::failure(format, event.message, options.max_fields).unwrap_or(Reason::MissingHeader))
         }
     }
 }
 
 /// Hands the message of a syslog line to the parser that knows it.
 fn read_message<'a>(line: &'a Line<'a>, header: &header::Header<'a>, options: &Options) -> Result<Event<'a>, Reason> {
-    let is_cef = cef::starts(header.message);
-    if is_cef {
-        match cef::parse(header.message, options.max_fields) {
+    let wrapper = wrapped::starts(header.message);
+    if let Some(format) = wrapper {
+        match wrapped::parse(format, header.message, line, header, options) {
             Err(Reason::TooManyFields) => return Err(Reason::TooManyFields),
             Err(_) => {}
-            Ok(cef) => return Ok(cef.event(line, header, options)),
+            event => return event,
         }
     }
     let mut event = authlog::parse(line, header, header.time(options).ok_or(Reason::BadTimestamp)?);
-    event.warnings.malformed_cef = is_cef;
+    event.warnings.malformed_cef = wrapper == Some(Format::Cef);
+    event.warnings.malformed_leef = wrapper == Some(Format::Leef);
     Ok(event)
 }

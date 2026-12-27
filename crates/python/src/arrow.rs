@@ -110,7 +110,7 @@ columns! {
     message: StringBuilder = Some(event.message());
     event_code: StringBuilder = event.code();
     product_name: StringBuilder = Some(event.product());
-    product_vendor_name: StringBuilder = event.cef.as_ref().map(|cef| cef.vendor.as_ref()).filter(|name| !name.is_empty());
+    product_vendor_name: StringBuilder = event.wrapped.as_ref().map(|wrapped| wrapped.vendor.as_ref()).filter(|name| !name.is_empty());
     log_provider: StringBuilder = event.program;
     log_facility: StringBuilder = event.facility_name();
     original_time: StringBuilder = event.time.original;
@@ -128,9 +128,9 @@ columns! {
     dst_port: Int32Builder = event.destination().port.map(i32::from);
     service_name: StringBuilder = event.service;
     auth_protocol: StringBuilder = event.over_ssh.then_some("SSH");
-    action: StringBuilder = event.cef.as_ref().and_then(|cef| cef.action());
-    protocol_name: StringBuilder = event.cef.as_ref().and_then(|cef| cef.protocol_name());
-    app_protocol_name: StringBuilder = event.cef.as_ref().and_then(|cef| cef.application_protocol());
+    action: StringBuilder = event.wrapped.as_ref().and_then(|wrapped| wrapped.action());
+    protocol_name: StringBuilder = event.wrapped.as_ref().and_then(|wrapped| wrapped.protocol_name());
+    app_protocol_name: StringBuilder = event.wrapped.as_ref().and_then(|wrapped| wrapped.application_protocol());
     http_method: StringBuilder = http(event).and_then(|http| http.known_method());
     http_version: StringBuilder = http(event).and_then(|http| http.version.as_deref());
     url_string: StringBuilder = url(event).and_then(|url| url.full.as_deref());
