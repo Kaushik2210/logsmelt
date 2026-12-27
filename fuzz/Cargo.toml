@@ -43,6 +43,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "leef"
+path = "fuzz_targets/leef.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "message"
 path = "fuzz_targets/message.rs"
 test = false

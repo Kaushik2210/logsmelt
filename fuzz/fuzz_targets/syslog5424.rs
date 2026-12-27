@@ -43,7 +43,10 @@ fuzz_target!(|input: (Vec<(&str, Vec<(&str, &str)>)>, &str)| {
     let value: Value = serde_json::from_slice(&out).expect("valid JSON");
     let message = message.replace('\n', " ");
     let message = message.strip_prefix('\u{feff}').unwrap_or(&message);
-    assert_eq!(value["message"], format!("{message}."));
+    // A CEF or LEEF event as the message is read further, and has a message of its own.
+    if value["metadata"]["log_format"] == "syslog" {
+        assert_eq!(value["message"], format!("{message}."));
+    }
     assert_eq!(value["device"]["hostname"], "web1");
     let found = &value["unmapped"]["structured_data"];
     assert_eq!(found.as_object().map_or(0, |o| o.len()), expected.len());
