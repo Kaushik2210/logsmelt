@@ -1,0 +1,4 @@
+{"line_number": 13, "reason": "missing_fields", "message": "the line does not have the fields that this format requires", "raw": "Dec 25 10:00:13 fw1 LEEF:1.0|Acme|Edge"}
+{"line_number": 14, "reason": "unsupported_version", "message": "this version of the format is not known", "raw": "LEEF:3.0|Acme|Proxy|3|1|"}
+{"line_number": 15, "reason": "missing_fields", "message": "the line does not have the fields that this format requires", "raw": "LEEF:1.0|Acme|Proxy|3|1"}
+{"line_number": 16, "reason": "missing_header", "message": "the line does not start with the header that this format requires", "raw": "Dec 25 10:00:16 web1 sshd[1]: Invalid user LEEF:1.0|Evil|x|1|1|src=1.1.1.1 from 203.0.113.9 port 22"}

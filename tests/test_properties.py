@@ -22,6 +22,8 @@ HEADERS = [
     "203.0.113.9 - ",
     "CEF:0|a|b|1|2|n|5|",
     "<134>Dec 25 10:00:00 fw1 CEF:0|a|",
+    "LEEF:1.0|a|b|1|id|",
+    "<134>Dec 25 10:00:00 fw1 LEEF:2.0|a|b|1|id|^|",
     "",
 ]
 PROGRAMS = [
@@ -45,6 +47,8 @@ PIECES = [
     '] "', " [25/Dec/2026:10:00:00 +0000]", "GET ", " HTTP/1.1", '" 404 ', "://", "@", "?", "\\x41", "\\xff",
     "|", "src=", " dst=", " dpt=", " rt=", " act=", " suser=", "Dec 25 2026 10:00:00 ", "1798192800000", "CEF:0|",
     "\\=", "\\n",
+    "\tsrc=", "\tdst=", "\tdstPort=", "^usrName=", "\tdevTime=", "\tdevTimeFormat=", "MMM dd yyyy HH:mm:ss",
+    "yyMMdd", "z", "#011", "x5E|", "LEEF:1.0|",
 ]  # fmt: skip
 messages = st.lists(st.sampled_from(PIECES) | st.text(max_size=8), max_size=12).map("".join)
 log_text = st.builds(lambda h, p, m: h + p + m, st.sampled_from(HEADERS), st.sampled_from(PROGRAMS), messages)
@@ -207,4 +211,27 @@ def test_no_cef_value_moves_into_another_field(product, name, custom, user):
     assert event["message"] == name.replace("\n", " ")
     assert event.get("actor", {}).get("user", {}).get("name") == (user or None)
     assert event["unmapped"]["extension"] == {**custom, "act": "deny"} | ({} if user else {"suser": ""})
+    assert set(event["unmapped"].get("parse_warnings", [])) <= {"control_characters"}
+
+
+@given(
+    st.sampled_from([("^", "^"), ("x1f", "\x1f"), ("0xA6", "\xa6"), ("|", "|"), ("", "\t"), (None, "\t")]),
+    tricky,
+    st.dictionaries(st.from_regex(r"\Ax[A-Za-z0-9]{0,6}\Z"), tricky, max_size=5),
+    tricky,
+)
+def test_no_leef_value_moves_into_another_attribute(delimiter, product, custom, user):
+    # LEEF has no escapes, so its guide tells senders to keep separators out of values.
+    written, separator = delimiter
+    clean = str.maketrans({separator: "_", "\n": "_", "\r": "_"})
+    product, user = product.replace("|", "_").replace("\n", "_"), user.translate(clean)
+    custom = {key: value.translate(clean) for key, value in custom.items()}
+    head = f"LEEF:1.0|v|{product}|1|id|" if written is None else f"LEEF:2.0|v|{product}|1|id|{written}|"
+    pairs = {"usrName": user, **custom, "src": "203.0.113.9", "dst": "192.0.2.1", "dstPort": "22"}
+    event = ls.parse(head + separator.join(f"{key}={value}" for key, value in pairs.items())).to_dict()
+    assert event["src_endpoint"] == {"ip": "203.0.113.9"}
+    assert event["dst_endpoint"] == {"ip": "192.0.2.1", "port": 22}
+    assert event["metadata"]["product"]["name"] == (product or "unknown")
+    assert event.get("actor", {}).get("user", {}).get("name") == (user or None)
+    assert event["unmapped"].get("attributes", {}) == custom | ({} if user else {"usrName": ""})
     assert set(event["unmapped"].get("parse_warnings", [])) <= {"control_characters"}

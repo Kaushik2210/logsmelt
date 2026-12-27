@@ -1,0 +1,16 @@
+<134>Dec 25 10:00:00 fw1 LEEF:1.0|Acme|Edge Firewall|7.2|Connection denied|devTime=1798192800250	proto=TCP	src=203.0.113.9	srcPort=50000	dst=192.0.2.1	dstPort=22	sev=5	cat=Firewall	srcBytes=10	dstBytes=20	policy=edge 4	srcPostNAT=198.51.100.1
+LEEF:2.0|Acme|Edge Firewall|7.2|Connection allowed|^|devTime=1798192801^proto=17^src=2001:db8::1^dst=2001:db8::2^dstPort=53^sev=1
+<134>1 2026-12-25T10:00:03.5Z vault1 agent p1 m1 [x@32473 a="b"] LEEF:1.0|Acme|Vault|3|login|usrName=CORP\alice	isLoginEvent=true	src=203.0.113.9	domain=CORP	sev=9
+Dec 25 10:00:04 vault1 agent[7]: LEEF:1.0|Acme|Vault|3|login|usrName=mallory	devTimeFormat=yyyy-MM-dd'T'HH:mm:ss.SSSXXX	devTime=2026-12-25T15:30:04.125+05:30
+LEEF:1.0|Acme|Vault|3|job|devTime=12/25/26 10:00:05 AM IST	devTimeFormat=MM/dd/yy hh:mm:ss a z	url=https://shop.example/?id=1&b=2
+Dec 25 10:00:06 fw1 LEEF:1.0|Acme|Proxy|3|t|devTime=Dec 25 2026 09:00:00
+LEEF:1.0|Acme|Proxy|3|dup|devTime=1798192807	src=203.0.113.9	dst=192.0.2.1	dstPort=1	msg=hello	src=198.51.100.7
+<134>Dec 25 10:00:08 fw1 LEEF:1.0|Acme|Proxy|3|rsyslog|src=203.0.113.9#011dst=192.0.2.1#011dstPort=443#011msg=two words
+LEEF:1.0|Acme|Proxy|3|spaces|src=203.0.113.9 dst=192.0.2.1 dstPort=443
+LEEF:1.0|Acme|Proxy|3|tab in value|devTime=1798192810	free text	msg=one	two	k=v	
+LEEF:2.0|Acme|Proxy|3|no delimiter|devTime=1798192811	parse_warnings=x	msg=a|b	empty=
+LEEF:1.0|||||
+Dec 25 10:00:13 fw1 LEEF:1.0|Acme|Edge
+LEEF:3.0|Acme|Proxy|3|1|
+LEEF:1.0|Acme|Proxy|3|1
+Dec 25 10:00:16 web1 sshd[1]: Invalid user LEEF:1.0|Evil|x|1|1|src=1.1.1.1 from 203.0.113.9 port 22

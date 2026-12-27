@@ -1,0 +1,14 @@
+<13>Jan 18 11:07:53 192.168.1.1 LEEF:1.0|Microsoft|MSExchange|2013 SP1|15345|src=192.0.2.0	dst=172.50.123.1	sev=5	cat=anomaly	srcPort=81	dstPort=21	usrName=joe.black
+Jan 18 11:07:53 myhostname LEEF:2.0|Lancope|StealthWatch|6.5|41|^|src=192.0.2.0^dst=172.50.123.1^sev=5^cat=anomaly^srcPort=81^dstPort=21^usrName=joe.black
+<13>1 2019-01-18T11:07:53.520Z 192.168.1.1 LEEF:1.0|Microsoft|MSExchange|2013|7732|
+<133>1 2019-01-18T11:07:53.520+07:00 myhostname LEEF:1.0|Microsoft|MSExchange|2013|Logon Failure|
+LEEF:2.0|Vendor|Product|Version|EventID|x5E|src=172.16.77.100^sev=1
+LEEF:2.0|Vendor|Product|Version|EventID|xa6|src=172.16.77.100¦sev=10
+LEEF:1.0|Microsoft|Exchange|2013|Login Event|cat=Failed
+LEEF:1.0|Microsoft|Endpoint|2015|Conficker_worm|cat=Detected
+LEEF:1.0|Vendor|Product|1|1|calLanguage=fr	devTime=avril 09 2014 12:30:55
+LEEF:1.0|Vendor|Product|1|1|devTime=Jun 06 2015 16:07:36	devTimeFormat=MMM dd yyyy HH:mm:ss
+LEEF:1.0|Vendor|Product|1|1|devTime=Jun 06 2015 16:07:36.300	devTimeFormat=MMM dd yyyy HH:mm:ss.SSS
+LEEF:1.0|Vendor|Product|1|1|devTime=Jun 06 2015 02:07:36.300 GMT	devTimeFormat=MMM dd yyyy HH:mm:ss.SSS z
+LEEF:1.0|Vendor|Product|1|1|usrName=Joe.Smith	file name=pic07720.gif	EBFDFBE14D4=value
+LEEF:1.0|Vendor|Product|1|1|usrName=Joe	Smith
