@@ -189,10 +189,7 @@ impl<'a> Stamp<'a> {
         let (mut rest, mut pattern) = (original, pattern);
         while let Some(letter) = pattern.chars().next() {
             if let Some(quoted) = pattern.strip_prefix('\'') {
-                // Two quotes in a row stand for one.
-                let (literal, after) = quoted.split_once('\'')?;
-                rest = rest.strip_prefix(if literal.is_empty() { "'" } else { literal })?;
-                pattern = after;
+                (rest, pattern) = java_quoted(rest, quoted)?;
                 continue;
             }
             // Java refuses a T without quotes, but the letter has no other meaning.
@@ -211,7 +208,10 @@ impl<'a> Stamp<'a> {
             pattern = after;
             rest = rest.trim_start_matches([' ', '\t']);
             let end = match letter {
+                // One letter does not say whether the number has one digit or two.
+                _ if touches && count == 1 => return None,
                 _ if touches => count,
+                'a' => 2,
                 'z' | 'Z' | 'X' => run(rest, |b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b':')),
                 _ if is_text => run(rest, |b| b.is_ascii_alphabetic()),
                 _ => run(rest, |b| b.is_ascii_digit()),
@@ -433,11 +433,28 @@ fn offset(text: &str) -> Option<Offset> {
     }
 }
 
-/// `+05`, as Java's X may write it.
+/// Matches text after an opening quote, and returns what follows in both. Two quotes in
+/// a row stand for one, inside and outside quoted text.
+fn java_quoted<'a, 'p>(mut rest: &'a str, mut quoted: &'p str) -> Option<(&'a str, &'p str)> {
+    if let Some(after) = quoted.strip_prefix('\'') {
+        return Some((rest.strip_prefix('\'')?, after));
+    }
+    loop {
+        let (literal, after) = quoted.split_once('\'')?;
+        rest = rest.strip_prefix(literal)?;
+        let Some(more) = after.strip_prefix('\'') else {
+            return Some((rest, after));
+        };
+        rest = rest.strip_prefix('\'')?;
+        quoted = more;
+    }
+}
+
+/// Java reads zone names in any case, and X may leave out the minutes, as in `+05`.
 fn java_zone(text: &str) -> Option<Option<Offset>> {
     match text.as_bytes() {
         [b'+' | b'-', _, _] => offset(&format!("{text}00")).map(Some),
-        _ => named_zone(text),
+        _ => named_zone(&text.to_ascii_uppercase()),
     }
 }
 

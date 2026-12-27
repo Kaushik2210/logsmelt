@@ -305,6 +305,9 @@ fn other_date_formats() {
         // Java rejects an unquoted T, but it can only mean one thing.
         ("yyyy-MM-ddTHH:mm:ss.SSSZ", "2026-12-25T10:00:00.250+0000", TEN + 250),
         ("yyyy 'at' MM''dd HH:mm z", "2026 at 12'25 10:00 GMT", TEN),
+        ("yyyy-MM-dd hh:mm:ss aX", "2026-12-25 10:00:00 AMZ", TEN),
+        ("d MMM yyyy 'o''clock:' HH:mm z", "25 Dec 2026 o'clock: 10:00 GMT", TEN),
+        ("yyyy-MM-dd HH:mm:ss z", "2026-12-25 06:00:00 edt", TEN),
         ("MMM d yyyy HH:mm:ss z", "Dec  25 2026 10:00:00 GMT", TEN),
     ] {
         let (found, offset, inferred) = time(&format!("devTimeFormat={format}\tdevTime={written}"));
@@ -353,6 +356,8 @@ fn an_unreadable_time_is_kept_and_flagged() {
         ("2026-12-25 13:00:00 PM", "yyyy-MM-dd hh:mm:ss a"),
         ("2026-12-25", "yyyy-MM-dd"),
         ("10:00:00", "HH:mm:ss"),
+        // The 2nd at 02:12 or the 20th at 21:20.
+        ("2026/12/20212040", "yyyy/M/dHHmmss"),
         // Week year, day in year, and a letter that means nothing.
         ("2026-12-25 10:00:00", "YYYY-MM-dd HH:mm:ss"),
         ("2026-12-25 10:00:00", "yyyy-MM-DD HH:mm:ss"),
