@@ -2,7 +2,7 @@
 
 Turns security logs into [OCSF](https://schema.ocsf.io/1.10.0/) 1.10.0 events. The parser is written in Rust and used from Python. It assumes that whoever wrote the log may be attacking you.
 
-**Status: early.** It reads Linux `auth.log`, general syslog, nginx and Apache access logs, CEF and LEEF so far, and is not on PyPI yet.
+**Status: early.** It reads Linux `auth.log`, general syslog, nginx and Apache access logs, CEF, LEEF and AWS CloudTrail, and is not on PyPI yet.
 
 ## Quickstart
 
@@ -45,15 +45,18 @@ pl.concat(frames).filter(pl.col("status") == "Failure").group_by("src_ip").len()
 | nginx and Apache access logs: combined and common | `combined` | Works |
 | CEF, versions 0 and 1, with or without a syslog header | `cef` | Works |
 | LEEF, versions 1.0 and 2.0, with or without a syslog header | `leef` | Works |
-| AWS CloudTrail | | Planned |
+| AWS CloudTrail: log files as AWS stores them, or one record per line | `cloudtrail` | Works |
 
-The format is detected if you do not name it. A file may mix them: an sshd line gets the same event whichever header it has. RFC 5424 structured data ends up in `unmapped.structured_data`, CEF keys without a place in OCSF in `unmapped.extension`, and those of LEEF in `unmapped.attributes`.
+The format is detected if you do not name it. A file may mix them: an sshd line gets the same event whichever header it has. RFC 5424 structured data ends up in `unmapped.structured_data`, CEF keys without a place in OCSF in `unmapped.extension`, those of LEEF in `unmapped.attributes`, and those of CloudTrail in `unmapped.record`.
 
 ## What happens to each line
 
 - **Understood:** an Authentication (3002), SSH Activity (4007), HTTP Activity (4002) or Network Activity (4001) event.
+- **A CloudTrail record:** an API Activity (6003) event, or User Management (3007), Group Management (3006) or Authentication (3002) for IAM changes and console logins.
 - **Valid header, unknown message:** a Base Event (0) holding the whole message. This includes most CEF and LEEF events that are not connections.
 - **Not readable:** an error with the line number, a reason and the raw line. The run continues.
+
+In a CloudTrail file, `line_number` counts records instead of lines. If the file ends too early, the last error is `cut_short` and the command exits with status 1.
 
 The original line is always kept in `raw_data`, and fields OCSF has no place for are in `unmapped`. With `format="auto"`, input that is not clearly a known format is reported as `unknown`.
 
@@ -69,8 +72,10 @@ CEF and LEEF are only recognised at the start of a message, so a user name like 
 
 LEEF has no escapes at all. If a sender puts a tab from user input into a value, the text after it can pose as another attribute. `unclear_separator` marks the events where that shows, but it does not always show.
 
+CloudTrail records are JSON, where the same name can occur twice in an object. Programs disagree on which value counts, so logsmelt refuses such a record. Numbers are never rounded.
+
 - No `unsafe` code and no regular expressions in the parser.
-- Line length (64 KiB), key-value fields per line (1,024) and decompressed size (8 GiB) are limited. Change them with `Limits`.
+- Line length (64 KiB), JSON records (1 MiB), JSON nesting (32 levels), fields per event (10,000) and decompressed size (8 GiB) are limited. Change them with `Limits`.
 - Control characters are escaped in JSON. Invalid UTF-8 is replaced in text, and the exact bytes are kept in `unmapped.raw_data_base64`.
 
 Dicts and Arrow columns hold the original characters, so escape them before printing to a terminal.
@@ -79,26 +84,26 @@ Dicts and Arrow columns hold the original characters, so escape them before prin
 
 One laptop (Windows 11, Intel, 16 threads, Python 3.13), synthetic logs, lines per second, median of five runs (three for slogparse).
 
-| Case | auth.log | RFC 3164 | RFC 5424 | Access log | CEF | LEEF | Peak memory |
-|---|--:|--:|--:|--:|--:|--:|--:|
-| logsmelt, Arrow, all threads | 778,000 | 1,020,000 | 807,000 | 871,000 | 520,000 | 540,000 | 55 MB |
-| logsmelt, Arrow, 1 thread | 242,000 | 331,000 | 249,000 | 292,000 | 118,000 | 143,000 | 42 MB |
-| logsmelt, JSON lines, all threads | 431,000 | 611,000 | 479,000 | 441,000 | 290,000 | 327,000 | 60 MB |
-| logsmelt, JSON lines, 1 thread | 186,000 | 284,000 | 185,000 | 184,000 | 96,000 | 112,000 | 54 MB |
-| logsmelt, dicts | 54,000 | 86,000 | 67,000 | 65,000 | 41,000 | 45,000 | 91 MB |
-| Plain Python regex, dicts, not OCSF | 124,000 | 133,000 | 82,000 | 124,000 | 33,000 | 84,000 | 24 MB |
-| Plain Python regex, JSON lines, not OCSF | 55,000 | 67,000 | 39,000 | 51,000 | 22,000 | 46,000 | 24 MB |
-| [slogparse](https://github.com/cwccie/slogparse), OCSF JSON lines | 6,600 | 7,600 | 5,400 | cannot read it | 7,700 | 7,900 | 30 MB |
+| Case | auth.log | RFC 3164 | RFC 5424 | Access log | CEF | LEEF | CloudTrail | Peak memory |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| logsmelt, Arrow, all threads | 1,057,000 | 1,319,000 | 904,000 | 970,000 | 666,000 | 615,000 | 166,000 | 61 MB |
+| logsmelt, Arrow, 1 thread | 488,000 | 521,000 | 388,000 | 556,000 | 232,000 | 308,000 | 71,000 | 53 MB |
+| logsmelt, JSON lines, all threads | 704,000 | 845,000 | 464,000 | 692,000 | 418,000 | 470,000 | 103,000 | 64 MB |
+| logsmelt, JSON lines, 1 thread | 368,000 | 481,000 | 249,000 | 347,000 | 168,000 | 220,000 | 52,000 | 62 MB |
+| logsmelt, dicts | 120,000 | 177,000 | 107,000 | 142,000 | 90,000 | 111,000 | 31,000 | 97 MB |
+| Plain Python, dicts, not OCSF | 278,000 | 242,000 | 97,000 | 239,000 | 82,000 | 211,000 | 104,000 | 24 MB, CloudTrail 125 MB |
+| Plain Python, JSON lines, not OCSF | 130,000 | 160,000 | 69,000 | 122,000 | 52,000 | 114,000 | 57,000 | 24 MB, CloudTrail 125 MB |
+| [slogparse](https://github.com/cwccie/slogparse), OCSF JSON lines | 16,800 | 15,600 | 7,300 | cannot read it | 18,400 | 17,900 | cannot read it | 31 MB |
 
-JSON cases include writing the file. **Compare the rows, not the absolute numbers.** Other programs were running on the laptop, and the same tool has measured up to 2.3 times apart from one day to the next.
+Plain Python means a regex, and for CloudTrail the `json` module, which loads the whole file: 20,000 records took 125 MB, and more records take more. A CloudTrail record is about 1.2 KB, ten times an auth.log line. JSON cases include writing the file. **Compare the rows, not the absolute numbers.** The laptop ran on battery and changed speed: the same tool has measured up to 4 times apart within one day. auth.log and access logs were measured a second time, because the speed changed in the middle of their first run.
 
 **Where logsmelt loses:**
 
-- **Dicts are slower than a plain regex**, by 1.2 to 2.3 times, except for CEF, where logsmelt is slightly faster. The regex fills about ten fields and logsmelt builds a full nested event, but if ten fields are all you need, the regex is faster. Prefer Arrow or JSON lines for large files.
-- **It uses more memory** than both, though the amount does not grow with the file.
-- **JSON gains only 2.2 to 3 times from 16 threads**, because joining and writing the output is done by one.
-- **CEF and LEEF are its slowest formats**, and slogparse's fastest. On one thread the lead over slogparse is 13 and 14 times there, against 28 to 38 times for the others.
-- **Each new format costs a little.** auth.log is roughly 5 to 10% slower than when it was the only format. Adding LEEF made no measurable difference.
+- **Dicts are slower than plain Python** for five of the seven formats: 1.4 to 2.3 times for logs, and 3.3 times for CloudTrail. The regex fills about ten fields and `json` only decodes, while logsmelt builds a full nested event. Prefer Arrow or JSON lines for large files.
+- **CloudTrail on one thread is slightly slower than Python's `json` module** reading and writing the same records without converting them. With all threads it is 1.8 times faster.
+- **It uses more memory** than a regex or slogparse, though the amount does not grow with the file.
+- **JSON gains only 1.8 to 2.5 times from 16 threads**, because joining and writing the output is done by one.
+- **CEF and LEEF have the smallest lead over slogparse**: 9 and 12 times on one thread, against 22 to 34 times for auth.log and syslog.
 
 Run it yourself: `python bench/run.py --format cef --slogparse PATH_TO_CHECKOUT` (needs `psutil` on Windows).
 
@@ -119,8 +124,11 @@ Run it yourself: `python bench/run.py --format cef --slogparse PATH_TO_CHECKOUT`
 - **LEEF needs its separators.** `#011`, which rsyslog writes for a tab, works. Attributes separated by spaces, as in text copied from a web page, stay together in one value, marked `unclear_separator`.
 - **LEEF dates** must be epoch seconds or milliseconds, or come with a `devTimeFormat`, and use English month names. Otherwise the syslog time is used and the event is marked `unreadable_time`.
 - **The LEEF rules** come from Juniper's edition of IBM's guide, because IBM's site refuses automated access.
+- **CloudTrail: only log files and single records.** The output of `aws cloudtrail lookup-events`, events wrapped by EventBridge, and digest files are not supported.
+- **CloudTrail's `AssumeRole`** and similar calls are API Activity events, not logins. Only `ConsoleLogin` is an Authentication event.
+- **CloudTrail activities come from the first word of the call**, such as `Get` or `Delete`. Calls that start with another word have activity 99 and the full name in `activity_name`.
 - **`su` from the shadow package** is recognised only through its PAM lines.
-- **Severity is 0 (Unknown)** unless the line gives one: a syslog priority, a CEF severity or a LEEF `sev`. logsmelt does not score events.
+- **Severity is 0 (Unknown)** unless the line gives one: a syslog priority, a CEF severity or a LEEF `sev`. For CloudTrail it is always 1 (Informational). logsmelt does not score events.
 - **Forking after using threads can hang.** With `multiprocessing`, use the `spawn` start method.
 - **Free-threaded Python** is not supported.
 - Two indirect dependencies of the Arrow library, `chrono` and `chrono-tz`, are flagged as unmaintained. Neither has a known vulnerability.
@@ -131,7 +139,7 @@ Run it yourself: `python bench/run.py --format cef --slogparse PATH_TO_CHECKOUT`
 $ pip install . --group dev
 $ cargo test -p logsmelt-core
 $ python -m pytest
-$ cargo +nightly fuzz run forged_address    # Linux; also: line, syslog5424, combined, cef, leef, message, reader
+$ cargo +nightly fuzz run forged_address    # Linux; also: line, syslog5424, combined, cef, leef, cloudtrail, message, reader, records
 ```
 
 Golden events are checked with [ocsf-toolkit](https://github.com/ocsf/ocsf-toolkit/releases/tag/v0.9.0). Put it on your `PATH` or set `OCSF_TOOLKIT`; without it that test is skipped. After an intended change in output, run `python tests/test_golden.py` and review the diff.

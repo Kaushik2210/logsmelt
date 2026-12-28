@@ -294,11 +294,46 @@ IBM owns LEEF, but its site refuses automated access. I read the edition that Ju
 - **`srcBytes` and `dstBytes` are not mapped.** The guide describes them as "from the event source" and "to the event destination", which is the same direction.
 - **The guide's RFC 5424 header stops after the host.** Such lines are read, for CEF too, and flagged as `nonstandard_header`.
 
-### Later formats (confirmed again at the start of each phase)
+### Phase 6: AWS CloudTrail
 
-| Format | Default class | Notes |
-|---|---|---|
-| CloudTrail | API Activity 6003 | `ConsoleLogin` to 3002, user changes to 3007, group changes to 3006 |
+Read from AWS's user guide: [record contents](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-event-reference-record-contents.html), [userIdentity](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-event-reference-user-identity.html), [console sign-ins](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-event-reference-aws-console-sign-in-events.html), [log file examples](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-log-file-examples.html) and [Insights](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-insights-fields-trails.html). OCSF publishes [a mapping of its own](https://github.com/ocsf/examples/tree/main/mappings/markdown/AWS/v1.5.0/CloudTrail) for schema 1.5.0. This one follows it, moved to 1.10.0, except where noted.
+
+| Record | Class |
+|---|---|
+| `ConsoleLogin` from `signin.amazonaws.com` | Authentication (3002) |
+| IAM calls that change a named user | User Management (3007) |
+| IAM calls that change a group | Group Management (3006) |
+| Every other call | API Activity (6003) |
+| Insights events, or a call without a source address | Base Event (0) |
+
+| CloudTrail | Goes to |
+|---|---|
+| `eventTime`, `eventID`, `sharedEventID` | `time`, `metadata.uid`, `metadata.correlation_uid` |
+| `eventName`, `eventSource`, `apiVersion` | `api.operation`, `api.service.name`, `api.version` |
+| `requestID`, `requestParameters`, `responseElements` | `api.request`, `api.response` |
+| `errorCode`, `errorMessage` | `status_code`, `status_detail`, and `status` Failure |
+| `userIdentity` | `actor`: user, session, role, application and identity provider |
+| `sourceIPAddress` | `src_endpoint`: an address, the host name of an AWS service, or a plain name such as `AWS Internal` |
+| `awsRegion`, `recipientAccountId` | `cloud` |
+| `resources` | `resources`, if every one of them has an ARN |
+| Every other key | `unmapped.record`, under its own name and place |
+
+- **The activity comes from the first word of the name**: `GetObject` is Read, `DeleteUser` is Delete. OCSF's mapping looks for such words anywhere in the name, where a later word can win. A first word that is not clear gives activity 99 with the name.
+- **Only `AwsApiCall` records without an error count as Success.** Service events are not requests, so they get no status.
+- **An IAM call without a user name** changes the caller for a few calls, such as `ChangePassword` and `CreateAccessKey`. The caller is then the user. For other calls the record stays API Activity.
+- **`AssumeRole` and the other STS calls stay API Activity.** OCSF's mapping calls them Authentication. I kept the general class, because they hand out credentials for a role and AWS records them as ordinary calls.
+- **`HIDDEN_DUE_TO_SECURITY_REASONS` is not a user name.** AWS writes it when the name typed at the console does not exist. It stays in `unmapped`.
+- **Another major version is an error.** AWS adds fields within a major version and recommends "an equal-to comparison on the major version number".
+
+**JSON.** The reader is our own. `serde_json`, the usual choice, silently keeps one of two values with the same name, rounds long numbers by default, and has a fixed depth limit.
+
+- **A name that occurs twice in one object is an error**, because programs disagree on which value counts. An attacker could show one address to us and another to the next tool.
+- **Numbers are never rounded.** Those that other programs cannot hold are written as text.
+- **Half a surrogate pair** (`\ud83d`) is not a character. The string stays as written and is flagged as `undecoded_escape`.
+- **No recursion**, so a deep record cannot overflow the stack, whatever the limit.
+- The fuzz target compares it with `serde_json`: both must agree on what is valid and on what it means.
+
+**Files.** The records of `{"Records":[...]}` are cut out while streaming, so memory does not grow with the file. Several such files after each other work, as `zcat` produces them, and so does one record per line. `line_number` is then the place of the record. Text that does not belong is reported as an error, not skipped, and a file that ends inside the list gives `cut_short`.
 
 ## 8. Security
 
@@ -322,9 +357,9 @@ Phase 1 found two more ways in. A directory name containing ` ; USER=nobody ; CO
 | Limit | Default | Reason |
 |---|---|---|
 | Line length | 64 KiB | RFC 5424 says receivers should accept at least 2,048 bytes |
-| CloudTrail record (Phase 6) | 1 MiB | AWS limits events to 256 KB from version 1.05 |
-| Nesting depth (with the first nested format) | 32 | My judgement |
-| Fields per event | 1,024 | My judgement. Counts structured data parameters, and elements without any |
+| JSON record | 1 MiB | AWS limits events to 256 KB from version 1.05, and to 1 MB in event data stores |
+| Nesting depth of JSON | 32 | My judgement |
+| Fields per event | 10,000 | My judgement. Counts JSON names at every depth, and structured data parameters. It was 1,024 until Phase 6, but AWS responses that list many resources hold thousands of names |
 | Decompressed size | 8 GiB | My judgement; memory stays bounded anyway |
 
 ## 9. Testing and benchmarks
@@ -333,13 +368,13 @@ Phase 1 found two more ways in. A directory name containing ` ; USER=nobody ; CO
 - **Golden files**: synthetic input with expected OCSF, all schema-validated.
 - **Property tests** (hypothesis): never crashes, every input line is accounted for, `raw_data` matches the input, and one-line and file parsing agree.
 - **Fuzzing runs on Linux** (CI, plus Ubuntu under WSL here). cargo-fuzz needs nightly Rust, and its docs disagree on Windows: the README says it is unsupported, the book says it works.
-- **Benchmark**: lines/s and peak memory for dict, JSON lines and Arrow, on 1 and all threads, against slogparse and a plain Python regex. slogparse gets lines with a priority prefix, since it cannot read the others. The README will report where we lose.
+- **Benchmark**: lines/s and peak memory for dict, JSON lines and Arrow, on 1 and all threads, against slogparse and a plain Python regex, or the `json` module for CloudTrail. slogparse gets lines with a priority prefix, since it cannot read the others. The README will report where we lose.
 
 ## 10. Risks and stop rule
 
 | Risk | Response |
 |---|---|
-| Tenzir ships a small, embeddable, cross-platform library | Check again at the start of each phase. This is the biggest risk. Phase 5 check: not yet, 7.0.0 is still the newest, at 133 to 178 MB with no Windows build |
+| Tenzir ships a small, embeddable, cross-platform library | Check again at the start of each phase. This is the biggest risk. Phase 6 check (2026-12-28): not yet, 7.0.0 is still the newest, at 133 to 178 MB with no Windows build |
 | Nobody needs it | Show Phase 1 to a few SOC analysts before building Phase 2 |
 | Dict output is not much faster than Python | Measure it in Phase 1; recommend JSON lines or Arrow in the docs |
 | OCSF changes often | One pinned version, upgraded on purpose with a golden file diff |
@@ -349,6 +384,8 @@ Phase 1 found two more ways in. A directory name containing ` ; USER=nobody ; CO
 **Stop rule.** After Phase 1, stop or rethink if single-thread JSON lines output is less than **10 times** slogparse's OCSF speed on the same lines, or if any golden event fails schema validation. The 10x figure is my proposal.
 
 **Phase 1 result:** passed. JSON lines on one thread ran at 23 and 34 times slogparse's speed in two runs, and all golden events validate with no errors or warnings.
+
+**After Phase 6:** auth.log, which the rule was made for, still passes, and all golden events validate. JSON lines on one thread ran at 22 (auth.log), 31 (RFC 3164), 34 (RFC 5424), 9 (CEF) and 12 (LEEF) times slogparse's speed. CEF is just under 10 times this time. That is not a slowdown of ours: the Phase 5 build and this one read CEF equally fast when run in turns, and auth.log showed no clear difference either. The laptop ran on battery, and its speed changed by up to 4 times during the day. slogparse cannot read CloudTrail. Against Python's `json` module, which only decodes and encodes, one thread is slightly slower.
 
 **After Phase 5:** still passed. JSON lines on one thread ran at 28 (auth.log), 38 (RFC 3164), 34 (RFC 5424), 13 (CEF) and 14 (LEEF) times slogparse's speed. slogparse cannot read access logs. All golden events validate. After Phase 4 I reported 25 times for CEF. That was too high, because slogparse ran unusually slowly in that session. The Phase 4 build and this one read CEF at the same speed when run in turns.
 
@@ -369,5 +406,5 @@ All three were approved as recommended: go ahead, `logsmelt`, infer and flag. Th
 - Web logs: [Apache mod_log_config](https://httpd.apache.org/docs/2.4/mod/mod_log_config.html), [nginx log module](https://nginx.org/en/docs/http/ngx_http_log_module.html)
 - [CEF version 27](https://www.microfocus.com/documentation/arcsight/arcsight-smartconnectors-24.1/pdfdoc/cef-implementation-standard/cef-implementation-standard.pdf) (January 2024)
 - LEEF: Juniper's edition of the guide and Java's date letters, linked in section 7
-- CloudTrail: [record contents](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-event-reference-record-contents.html), [limits](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/WhatIsCloudTrail-Limits.html)
+- CloudTrail: AWS's guide and OCSF's mapping, linked in section 7, and [limits](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/WhatIsCloudTrail-Limits.html)
 - Tooling: [PyO3 parallelism](https://pyo3.rs/v0.30.1/parallelism.html), [PyO3 free-threading](https://pyo3.rs/v0.30.1/free-threading.html), [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz), [Rust Fuzz Book](https://rust-fuzz.github.io/book/cargo-fuzz/setup.html)
