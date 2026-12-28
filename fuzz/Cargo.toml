@@ -50,6 +50,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "cloudtrail"
+path = "fuzz_targets/cloudtrail.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "message"
 path = "fuzz_targets/message.rs"
 test = false
@@ -66,6 +73,13 @@ bench = false
 [[bin]]
 name = "reader"
 path = "fuzz_targets/reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "records"
+path = "fuzz_targets/records.rs"
 test = false
 doc = false
 bench = false
