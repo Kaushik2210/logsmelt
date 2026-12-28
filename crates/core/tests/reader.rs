@@ -126,6 +126,19 @@ fn a_file_gets_the_format_most_of_its_lines_show() {
 }
 
 #[test]
+fn a_modern_syslog_file_is_recognised_by_its_system_programs() {
+    let line = |program: &str| format!("2026-12-25T10:00:00.123456+00:00 web1 {program}: something\n");
+    let other = line("server[7]").repeat(20);
+    assert_eq!(detected(&other), None);
+    assert_eq!(detected(&format!("{other}{}", line("kernel"))), Some(Format::Syslog3164));
+    // One such line in the log of an application is not enough.
+    for text in ["started", "INFO server: started", "started the server"] {
+        let app = format!("2026-12-25T10:00:00.123456+00:00 {text}\n").repeat(20);
+        assert_eq!(detected(&format!("{app}{}", line("kernel"))), None, "{text}");
+    }
+}
+
+#[test]
 fn a_file_without_a_clear_majority_has_no_single_format() {
     assert_eq!(detected(&format!("{NEW}{KERNEL}")), None);
     assert_eq!(detected(&format!("{ACCESS}{KERNEL}")), None);

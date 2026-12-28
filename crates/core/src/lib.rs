@@ -169,7 +169,8 @@ fn is_rfc5424(text: &str) -> bool {
 /// True if the line has the outer structure of `format`, whatever its message.
 pub fn has_structure(line: &Line<'_>, format: Format) -> bool {
     match format {
-        Format::AuthLog | Format::Syslog3164 => header::parse(line.text()).is_some(),
+        Format::AuthLog => header::parse(line.text()).is_some(),
+        Format::Syslog3164 => header::parse(line.text()).is_some_and(|header| header.could_be_rfc3164()),
         Format::Syslog5424 => is_rfc5424(line.text()),
         Format::Combined => combined::parse(line.text()).is_ok(),
         Format::Cef | Format::Leef => wrapped_format(line.text()) == Some(format),

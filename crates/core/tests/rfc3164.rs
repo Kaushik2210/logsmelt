@@ -120,6 +120,28 @@ fn detection_accepts_only_what_the_rfc_describes() {
     ] {
         assert_eq!(detected(line), None, "{line}");
     }
+    // rsyslog's own file format, from programs that only a system log has.
+    for line in [
+        "2026-12-25T10:00:00.123456+00:00 web1 kernel: usb 1-1: new device",
+        "2026-12-25T10:00:00.123456+05:30 web1 systemd[1]: Started cron.service.",
+        "2026-12-25T10:00:00.123456+00:00 web1 rsyslogd: [origin software=\"rsyslogd\"] start",
+        "2026-12-25T10:00:00.123456+00:00 web1 CRON[7]: (root) CMD (true)",
+    ] {
+        assert_eq!(detected(line), Some(Format::Syslog3164), "{line}");
+    }
+    for line in [
+        "2026-12-25T10:00:00.123456+00:00 INFO kernel: started",
+        "2026-12-25T10:00:00.123456+00:00 warning systemd[1]: started",
+        "2026-12-25T10:00:00.123+00:00 web1 kernel: started",
+        "2026-12-25T10:00:00.123456Z web1 kernel: started",
+        "2026-12-25T10:00:00.123456+00:00 kernel: started",
+        "2026-12-25T10:00:00.123456+00:00 web1 systemd: started",
+        "2026-12-25T10:00:00.123456+00:00 web1 server[7]: started",
+        "2026-12-25T10:00:00.123456+00:00 INFO login: started",
+    ] {
+        assert_eq!(detected(line), None, "{line}");
+    }
+    assert_eq!(detected("2026-12-25T10:00:00.123456+00:00 web1 login[7]: ROOT LOGIN ON tty1"), Some(Format::AuthLog));
     // auth.log lines keep their own name.
     assert_eq!(detected("<38>Dec 25 10:00:00 web1 sshd[7]: anything"), Some(Format::AuthLog));
 }

@@ -148,7 +148,7 @@ logsmelt parse auth.log --format auto --out events.jsonl --errors errors.jsonl
 - **The CLI always prints counts** of events, base events and errors. Without `--errors`, it says how many lines failed.
 - **Arrow uses one fixed set of columns** for every batch. `unmapped` is a JSON text column, because its keys differ per line.
 
-**Auto-detection** checks each line's structure and returns `unknown` if no format, or more than one, fits.
+**Auto-detection** checks each line's structure and returns `unknown` if no format, or more than one, fits. Syslog with an ISO time and no `<PRI>` looks like many application logs, so it needs rsyslog's exact time format and a program only a system log has (`kernel`, `systemd[N]`, `CRON[N]`, `rsyslogd`). In a file, most other lines must also have a host and a tag.
 
 **Missing year and time zone.** Traditional syslog timestamps have neither, but OCSF requires an exact time. Proposed rule:
 
@@ -176,6 +176,7 @@ Message shapes come from the source of [OpenSSH](https://github.com/openssh/open
 
 - **Checked:** one synthetic event for each of these passed the official 1.10.0 validator with 0 errors: failed logon, sudo, logoff, SSH close, Base Event and HTTP.
 - **`su`** and `runuser` from util-linux are parsed. `su` from the shadow package is covered only through its PAM lines.
+- **`login`** from util-linux gives Authentication 3002, Logon (1). `FAILED LOGIN N FROM PLACE` has the remote host or the terminal in the same place, so PLACE becomes `src_endpoint` only if it is an address or has a dot. Otherwise it is in `unmapped.login_from`. Its `DIALUP` line stays a Base Event, as a `LOGIN` line follows it.
 - **`metadata.profiles` lists `host`** whenever an event has a `device`, because OCSF puts that field in the optional host profile. The validator warned about this in Phase 1.
 - **sudo is not Process Activity (1007).** That class needs a process ID or UID for the command, and sudo's log line does not give one. The validator rejects the event without one, and we would have to invent it. The command goes in `unmapped`.
 - **SSH has no protocol number in OCSF.** We use 99 (Other) with the text `SSH`.
@@ -184,7 +185,7 @@ Message shapes come from the source of [OpenSSH](https://github.com/openssh/open
 
 ### Phase 2: syslog RFC 3164 and RFC 5424
 
-Both give a Base Event (0), unless the program is sshd, sudo, su or a PAM user: those messages go to the Phase 1 parser and get the same classes as in auth.log.
+Both give a Base Event (0), unless the program is sshd, sudo, su, login or a PAM user: those messages go to the Phase 1 parser and get the same classes as in auth.log.
 
 | Field | Goes to |
 |---|---|

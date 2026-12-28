@@ -22,13 +22,41 @@ impl<'a> Header<'a> {
     }
 
     /// With a priority there is no doubt. Without one, the traditional timestamp,
-    /// a host and a `tag:` are needed: many applications start their lines with an
-    /// ISO time, a level and a `name:`.
+    /// a host and a `tag:` are needed. Many applications start their lines with an
+    /// ISO time, a level and a `name:`, so there the tag must be a program that only
+    /// a system log has. A few such lines are enough to recognise a whole file.
     pub fn is_clearly_rfc3164(&self) -> bool {
         let traditional = self.stamp.as_ref().is_some_and(|stamp| !stamp.has_zone());
         let host = self.host.is_some_and(|host| is_host_name(host) || is_ip(host));
-        self.priority.is_some() || (traditional && host && self.program.is_some())
+        self.priority.is_some() || (host && ((traditional && self.program.is_some()) || self.is_from_the_system()))
     }
+
+    /// Fits in a syslog file that other lines have identified. With an ISO time it
+    /// must not look like an application's own log.
+    pub fn could_be_rfc3164(&self) -> bool {
+        let iso = self.stamp.as_ref().is_some_and(Stamp::has_zone);
+        self.priority.is_some() || !iso || (self.program.is_some() && self.host.is_some_and(|host| !is_level(host)))
+    }
+
+    fn is_from_the_system(&self) -> bool {
+        self.stamp.as_ref().is_some_and(Stamp::is_rsyslog_file_format)
+            && !self.host.is_some_and(is_level)
+            && match self.program {
+                Some("kernel") => self.pid.is_none(),
+                Some("systemd" | "CRON") => self.pid.is_some(),
+                Some("rsyslogd") => true,
+                _ => false,
+            }
+    }
+}
+
+/// A log level where a syslog line has its host.
+fn is_level(word: &str) -> bool {
+    const LEVELS: [&str; 14] = [
+        "trace", "debug", "info", "notice", "warn", "warning", "err", "error", "crit", "critical", "alert", "emerg",
+        "fatal", "panic",
+    ];
+    LEVELS.iter().any(|level| word.eq_ignore_ascii_case(level))
 }
 
 pub fn parse(text: &str) -> Option<Header<'_>> {

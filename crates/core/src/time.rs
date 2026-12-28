@@ -110,6 +110,12 @@ impl<'a> Stamp<'a> {
         self.second < 60 && decimals <= 6 && colon
     }
 
+    /// `2026-12-25T10:00:00.123456+00:00`, which is how rsyslog's
+    /// `RSYSLOG_FileFormat` writes the time (`date-rfc3339`).
+    pub fn is_rsyslog_file_format(&self) -> bool {
+        self.original.len() == 32 && self.is_rfc5424()
+    }
+
     /// Only used to choose the better error message.
     pub fn looks_like_one(text: &str) -> bool {
         let bytes = text.as_bytes();

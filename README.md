@@ -41,7 +41,7 @@ On Windows, install `tzdata` as well if you turn Polars rows into Python objects
 
 | Format | Name | Status |
 |---|---|---|
-| Linux auth.log: sshd, PAM, sudo, su | `authlog` | Works |
+| Linux auth.log: sshd, PAM, sudo, su, login | `authlog` | Works |
 | Syslog RFC 3164, with or without the `<PRI>` prefix | `syslog3164` | Works |
 | Syslog RFC 5424, with structured data | `syslog5424` | Works |
 | nginx and Apache access logs: combined and common | `combined` | Works |
@@ -113,10 +113,10 @@ Run it yourself: `python bench/run.py --format cef --slogparse PATH_TO_CHECKOUT`
 
 - **Traditional syslog times have no year or zone.** logsmelt picks the latest year that is not in the future compared with the file's modified time, and assumes UTC. Each guess is listed in `unmapped.time_inferred`. If the log is in local time, pass `tz=`, or every event will be off by the difference. Copying a file can change its modified time, so pass `year=` for old logs.
 - **Some lines have no time at all.** RFC 5424 allows `-`, and some devices send only a priority. These get the file's modified time, marked as `time` in `unmapped.time_inferred`.
-- **General syslog messages are not interpreted.** Apart from sshd, PAM, sudo and su, each one becomes a Base Event with its header fields, structured data and message.
-- **Syslog without `<PRI>` and with ISO times is not detected**, because many applications log in the same shape. Pass `format="syslog3164"`. auth.log lines are still recognised by their program.
+- **General syslog messages are not interpreted.** Apart from sshd, PAM, sudo, su and login, each one becomes a Base Event with its header fields, structured data and message.
+- **Syslog without `<PRI>` and with ISO times** (`/var/log/syslog` on current Debian and Ubuntu) has the same shape as many application logs. A file is detected if its first lines include some from `kernel`, `systemd[N]`, `CRON[N]` or `rsyslogd`. Otherwise, and for most single lines, pass `format="syslog3164"`. auth.log lines are still recognised by their program.
 - **It reads files, not the network.** Messages with a byte count in front (RFC 6587 octet counting) and messages containing newlines are not supported.
-- **Message wording** was taken from the source of OpenSSH 10.6, Linux-PAM, sudo and util-linux. Everything has been tested on synthetic lines only, not on real production logs. Other wording becomes a Base Event.
+- **Message wording** was taken from the source of OpenSSH 10.6, Linux-PAM, sudo and util-linux. The tests use synthetic lines. The only real logs tried so far are `auth.log` and `syslog` from one Ubuntu machine under WSL (66,187 lines, no errors), which had no sshd or sudo messages. The other formats have not met real logs. Other wording becomes a Base Event.
 - **Access logs must use the default escaping.** With nginx's `escape=none`, or httpd before 2.0.46, a client can forge fields and no parser can tell.
 - **Custom access log formats are not supported.** Fields after the user agent are kept as text in `unmapped.extra_fields`, so nginx's common `$http_x_forwarded_for` is not used as an address. Formats that start with the server name (`vhost_combined`) are not detected; if you name the format, the client is left in `unmapped.client_fields`.
 - **Access logs sent through syslog** become Base Events, with the access line as the message.
@@ -129,7 +129,9 @@ Run it yourself: `python bench/run.py --format cef --slogparse PATH_TO_CHECKOUT`
 - **CloudTrail: only log files and single records.** The output of `aws cloudtrail lookup-events`, events wrapped by EventBridge, and digest files are not supported.
 - **CloudTrail's `AssumeRole`** and similar calls are API Activity events, not logins. Only `ConsoleLogin` is an Authentication event.
 - **CloudTrail activities come from the first word of the call**, such as `Get` or `Delete`. Calls that start with another word have activity 99 and the full name in `activity_name`.
-- **`su` from the shadow package** is recognised only through its PAM lines.
+- **`su` and `login` from the shadow package** are recognised only through their PAM lines.
+- **A root login on a terminal** gives `user.uid` 0 and no name, because `login` writes `ROOT LOGIN` for any account with that uid.
+- **systemd-logind messages** stay Base Events. PAM reports the same sessions.
 - **Severity is 0 (Unknown)** unless the line gives one: a syslog priority, a CEF severity or a LEEF `sev`. For CloudTrail it is always 1 (Informational). logsmelt does not score events.
 - **Forking after using threads can hang.** With `multiprocessing`, use the `spawn` start method.
 - **Free-threaded Python** is not supported.
