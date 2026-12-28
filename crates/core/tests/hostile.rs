@@ -263,6 +263,56 @@ fn every_prefix_of_a_leef_line_is_handled() {
     }
 }
 
+const RECORD: &str = r#"{"eventVersion":"1.11","eventTime":"2026-12-25T10:00:00Z","#;
+
+#[test]
+fn cloudtrail_takes_linear_time() {
+    let shapes = [
+        ("{", "{"),
+        (RECORD, "\""),
+        (RECORD, "\\"),
+        (RECORD, "\"\\"),
+        (&format!("{RECORD}\"x\":"), "["),
+        (&format!("{RECORD}\"x\":"), "{\"a\":"),
+        (&format!("{RECORD}\"x\":"), "9"),
+        (&format!("{RECORD}\"x\":\""), "\\u0041"),
+        (&format!("{RECORD}\"x\":\""), "\\ud83d"),
+        (&format!("{RECORD}\"x\":\""), "\u{e9}\\n"),
+        (&format!("{RECORD}\"x\":[0"), ",[]"),
+        (&format!("{RECORD}\"x\":[0"), ",\"\""),
+        (&format!("{RECORD}\"x\":[0"), " "),
+    ];
+    let options =
+        Options { format: Some(Format::CloudTrail), max_fields: usize::MAX, max_depth: usize::MAX, ..options() };
+    for (start, unit) in shapes {
+        // Both cut short and, where that is possible, complete.
+        for end in ["", "\"}", "]}"] {
+            assert_linear(|repeats| format!("{start}{}{end}", unit.repeat(repeats)), &options);
+        }
+    }
+    let many = |member: &dyn Fn(usize) -> String| {
+        let line = |n: usize| format!("{RECORD}{}}}", (0..n / 4).map(member).collect::<Vec<_>>().join(","));
+        assert_linear(line, &options);
+    };
+    many(&|i| format!("\"{i}\":1"));
+    many(&|i| format!("\"{i:08}\":{{\"a\":1}}"));
+    let nested = |n: usize| format!("{RECORD}\"x\":{}1{}}}", "{\"a\":".repeat(n / 4), "}".repeat(n / 4));
+    assert_linear(nested, &options);
+}
+
+#[test]
+fn every_prefix_of_a_cloudtrail_record_is_handled() {
+    let line = r#"{"eventVersion":"1.11","eventTime":"2026-12-25T10:00:00.5Z","awsRegion":"é","eventName":"CréateUser","eventSource":"iam.amazonaws.com","userIdentity":{"type":"IAMUser","arn":"\u00e9","sessionContext":{"sessionIssuer":{"type":"Role"}}},"sourceIPAddress":"::1","requestID":"é","requestParameters":{"userName":"\ud83d\ude00é","n":[-1.5e+3,null,true,{}]},"resources":[{"ARN":"é"}]}"#.as_bytes();
+    for end in 0..=line.len() {
+        for start in [0, 24] {
+            for format in [None, Some(Format::CloudTrail), Some(Format::Syslog3164)] {
+                let text = line.get(start..end).unwrap_or_default();
+                let _ = parse_line(&Line::new(text), &Options { format, ..options() });
+            }
+        }
+    }
+}
+
 #[test]
 fn control_characters_beyond_ascii_are_flagged() {
     // U+009B starts a terminal escape sequence on its own.

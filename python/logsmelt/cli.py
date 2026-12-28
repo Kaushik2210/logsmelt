@@ -12,7 +12,7 @@ from typing import Any, BinaryIO
 from . import FORMATS, OCSF_VERSION, Limits, ParseError, __version__, parse_file
 
 # Reasons that mean the end of the file was never reached.
-INCOMPLETE = {"decompressed_too_large", "corrupt_gzip"}
+INCOMPLETE = {"decompressed_too_large", "corrupt_gzip", "cut_short"}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -29,10 +29,12 @@ def build_parser() -> argparse.ArgumentParser:
     command.add_argument("--tz", help="zone of timestamps without one, e.g. Europe/Berlin (default: UTC)")
     command.add_argument("--threads", type=int, help="number of threads (default: all)")
     command.add_argument("--max-line-bytes", type=int, default=defaults.max_line_bytes)
+    command.add_argument("--max-record-bytes", type=int, default=defaults.max_record_bytes, help="longest JSON record")
     command.add_argument("--max-decompressed-bytes", type=int, default=defaults.max_decompressed_bytes)
     command.add_argument(
         "--max-fields", type=int, default=defaults.max_fields, help="most key-value fields in one line"
     )
+    command.add_argument("--max-depth", type=int, default=defaults.max_depth, help="deepest nesting of JSON")
     return parser
 
 
@@ -65,8 +67,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         limits = Limits(
             max_line_bytes=args.max_line_bytes,
+            max_record_bytes=args.max_record_bytes,
             max_decompressed_bytes=args.max_decompressed_bytes,
             max_fields=args.max_fields,
+            max_depth=args.max_depth,
         )
         batches = parse_file(args.file, args.format, year=args.year, tz=args.tz, limits=limits, threads=args.threads)
     except (ValueError, OverflowError) as error:
@@ -107,7 +111,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("logsmelt: use --errors FILE to keep the lines that could not be parsed", file=sys.stderr)
     if incomplete:
         print(
-            f"logsmelt: stopped at line {incomplete.line_number}: {incomplete.reason}: {incomplete.message}",
+            f"logsmelt: stopped at line or record {incomplete.line_number}: {incomplete.reason}: {incomplete.message}",
             file=sys.stderr,
         )
         return 1

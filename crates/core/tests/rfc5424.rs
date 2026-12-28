@@ -221,7 +221,7 @@ fn too_many_parameters_is_an_error() {
     let line = format!("<34>1 - web1 app - - {} m", "[a@1]".repeat(5));
     assert_eq!(reason_with(line.as_bytes(), &options(4)), Reason::TooManyFields);
     assert_eq!(options(0).max_fields, 0);
-    assert_eq!(syslog5424().max_fields, 1024);
+    assert_eq!(syslog5424().max_fields, 10_000);
 }
 
 #[test]

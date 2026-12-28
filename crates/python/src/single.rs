@@ -71,9 +71,9 @@ pub fn parse(
     limits: Option<&PyLimits>,
 ) -> PyResult<PyEvent> {
     let limits = limits.map(|limits| limits.0.clone()).unwrap_or_default();
-    let options = options(format, year, tz, limits.max_fields, epoch_ms(SystemTime::now()))?;
-    let max = limits.max_line_bytes;
+    let options = options(format, year, tz, &limits, epoch_ms(SystemTime::now()))?;
     let mut raw = bytes(line)?;
+    let max = limits.max_bytes(&raw);
     let reason = if Line::new(&raw).raw().len() > max {
         raw.truncate(max);
         Some(Reason::LineTooLong)

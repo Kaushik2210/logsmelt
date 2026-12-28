@@ -1,7 +1,7 @@
-use arrow_array::builder::{Int32Builder, Int64Builder, StringBuilder, TimestampMillisecondBuilder};
+use arrow_array::builder::{BooleanBuilder, Int32Builder, Int64Builder, StringBuilder, TimestampMillisecondBuilder};
 use arrow_array::{Array, ArrayIterator, ArrayRef, RecordBatch, StructArray, TimestampMillisecondArray};
 use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
-use logsmelt_core::{Event, Http, OCSF_VERSION, Url};
+use logsmelt_core::{Event, Http, OCSF_VERSION, Trail, Url};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
@@ -104,23 +104,33 @@ columns! {
     severity_id: Int32Builder = small(event.severity_id);
     status_id: Int32Builder = event.status.and_then(|status| small(status.id()));
     status: StringBuilder = event.status.map(|status| status.name());
-    status_code: StringBuilder = event.status_code;
+    status_code: StringBuilder = event.status_code();
     status_detail: StringBuilder = event.status_detail();
     count: Int64Builder = event.count.map(i64::from);
     message: StringBuilder = Some(event.message());
+    event_uid: StringBuilder = trail(event).and_then(|trail| trail.event_id.as_deref());
     event_code: StringBuilder = event.code();
     product_name: StringBuilder = Some(event.product());
-    product_vendor_name: StringBuilder = event.wrapped.as_ref().map(|wrapped| wrapped.vendor.as_ref()).filter(|name| !name.is_empty());
+    product_vendor_name: StringBuilder = event.vendor();
     log_provider: StringBuilder = event.program;
     log_facility: StringBuilder = event.facility_name();
     original_time: StringBuilder = event.time.original;
     device_hostname: StringBuilder = event.device().hostname;
     device_ip: StringBuilder = event.device().ip;
-    user_name: StringBuilder = event.user.name;
-    user_uid: StringBuilder = event.user.uid;
+    user_name: StringBuilder = event.user().name;
+    user_uid: StringBuilder = event.user().uid;
     actor_user_name: StringBuilder = event.actor().name;
     actor_user_uid: StringBuilder = event.actor().uid;
-    src_ip: StringBuilder = event.src.ip;
+    actor_user_type: StringBuilder = trail(event).and_then(|trail| trail.identity.kind.as_deref());
+    actor_user_account_uid: StringBuilder = trail(event).and_then(|trail| trail.identity.account.as_deref());
+    actor_session_credential_uid: StringBuilder = trail(event).and_then(|trail| trail.identity.credential.as_deref());
+    actor_session_issuer: StringBuilder = trail(event).and_then(|trail| trail.identity.session_issuer.as_deref());
+    actor_session_is_mfa: BooleanBuilder = trail(event).and_then(|trail| trail.identity.session_is_mfa);
+    actor_application_name: StringBuilder = trail(event).and_then(|trail| trail.identity.application.as_deref());
+    group_name: StringBuilder = trail(event).and_then(|trail| trail.group.as_deref());
+    is_mfa: BooleanBuilder = trail(event).and_then(|trail| trail.is_mfa);
+    src_ip: StringBuilder = event.src.ip.or(trail(event).and_then(|trail| trail.source.ip));
+    src_domain: StringBuilder = trail(event).and_then(|trail| trail.source.domain);
     src_hostname: StringBuilder = event.src.hostname;
     src_port: Int32Builder = event.src.port.map(i32::from);
     dst_ip: StringBuilder = event.destination().ip;
@@ -138,9 +148,17 @@ columns! {
     url_path: StringBuilder = url(event).and_then(|url| url.path.as_deref());
     url_query_string: StringBuilder = url(event).and_then(|url| url.query.as_deref());
     referrer: StringBuilder = http(event).and_then(|http| http.referrer.as_deref());
-    user_agent: StringBuilder = http(event).and_then(|http| http.user_agent.as_deref());
+    user_agent: StringBuilder = user_agent(event);
     http_response_code: Int32Builder = http(event).map(|http| http.status.into());
     http_response_body_length: Int64Builder = http(event).map(|http| http.body_length);
+    api_operation: StringBuilder = trail(event).and_then(|trail| trail.operation.as_deref());
+    api_service_name: StringBuilder = trail(event).and_then(|trail| trail.service.as_deref());
+    api_request_uid: StringBuilder = trail(event).and_then(|trail| trail.request_id.as_deref());
+    api_request_data: StringBuilder = trail(event).and_then(|trail| trail.request_json());
+    api_response_data: StringBuilder = trail(event).and_then(|trail| trail.response_json());
+    cloud_provider: StringBuilder = trail(event).map(|_| "AWS");
+    cloud_region: StringBuilder = trail(event).and_then(|trail| trail.region.as_deref());
+    cloud_account_uid: StringBuilder = trail(event).and_then(|trail| trail.account.as_deref());
     ocsf_version: StringBuilder = Some(OCSF_VERSION);
     raw_data: StringBuilder = Some(event.raw);
     unmapped: StringBuilder = unmapped_json(event);
@@ -152,6 +170,17 @@ fn http<'e, 'a>(event: &'e Event<'a>) -> Option<&'e Http<'a>> {
 
 fn url<'e, 'a>(event: &'e Event<'a>) -> Option<&'e Url<'a>> {
     http(event)?.url.as_ref()
+}
+
+fn trail<'e, 'a>(event: &'e Event<'a>) -> Option<&'e Trail<'a>> {
+    event.trail.as_deref()
+}
+
+fn user_agent<'e>(event: &'e Event<'_>) -> Option<&'e str> {
+    match trail(event) {
+        Some(trail) => trail.user_agent.as_deref(),
+        None => http(event)?.user_agent.as_deref(),
+    }
 }
 
 fn small(value: i64) -> Option<i32> {

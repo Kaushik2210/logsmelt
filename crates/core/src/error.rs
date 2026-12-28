@@ -9,7 +9,11 @@ pub enum Reason {
     BadTimestamp,
     UnsupportedVersion,
     TooManyFields,
+    MalformedJson,
+    DuplicateNames,
+    TooDeep,
     LineTooLong,
+    CutShort,
     DecompressedTooLarge,
     CorruptGzip,
 }
@@ -26,7 +30,11 @@ impl Reason {
             Reason::BadTimestamp => "bad_timestamp",
             Reason::UnsupportedVersion => "unsupported_version",
             Reason::TooManyFields => "too_many_fields",
+            Reason::MalformedJson => "malformed_json",
+            Reason::DuplicateNames => "duplicate_names",
+            Reason::TooDeep => "too_deep",
             Reason::LineTooLong => "line_too_long",
+            Reason::CutShort => "cut_short",
             Reason::DecompressedTooLarge => "decompressed_too_large",
             Reason::CorruptGzip => "corrupt_gzip",
         }
@@ -43,7 +51,13 @@ impl Reason {
             Reason::BadTimestamp => "the timestamp is not a real date and time",
             Reason::UnsupportedVersion => "this version of the format is not known",
             Reason::TooManyFields => "the line has more fields than max_fields allows",
-            Reason::LineTooLong => "the line is longer than max_line_bytes; raw holds only its start",
+            Reason::MalformedJson => "the text is not valid JSON",
+            Reason::DuplicateNames => "a JSON object holds the same name twice, so its value is not certain",
+            Reason::TooDeep => "objects and lists are nested deeper than max_depth allows",
+            Reason::LineTooLong => {
+                "the line is longer than max_line_bytes, or the JSON record than max_record_bytes; raw holds only its start"
+            }
+            Reason::CutShort => "the file ends in the middle of its list of records",
             Reason::DecompressedTooLarge => {
                 "decompressed data went over max_decompressed_bytes; the rest of the file was not read"
             }

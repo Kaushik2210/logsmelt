@@ -314,6 +314,11 @@ impl<'a> Stamp<'a> {
         ))
     }
 
+    /// Epoch milliseconds, for a time with a year and a zone.
+    pub fn utc_ms(&self) -> Option<i64> {
+        Some(self.offset?.to_timestamp(self.civil(self.year?)?).ok()?.as_millisecond())
+    }
+
     pub fn resolve(&self, options: &Options) -> Option<EventTime<'a>> {
         let mut inferred = Inferred { leap_second: self.second == 60, ..Inferred::default() };
         if let Some(year) = self.year.or(options.year) {

@@ -120,7 +120,8 @@ impl Batch {
         self.options.format.map_or("unknown", |format| format.name())
     }
 
-    /// Number of the first line that is not blank, counted from 1.
+    /// Number of the first line that is not blank, counted from 1. In a CloudTrail file,
+    /// records are counted instead of lines.
     #[getter]
     fn first_line(&self) -> Option<u64> {
         self.raw.lines.first().map(|line| line.number)
@@ -237,7 +238,7 @@ pub fn parse_file(
     threads: Option<usize>,
 ) -> PyResult<BatchIterator> {
     let limits = limits.map(|limits| limits.0.clone()).unwrap_or_default();
-    let mut options = options(format, year, tz, limits.max_fields, 0)?;
+    let mut options = options(format, year, tz, &limits, 0)?;
     let threads = Threads::new(threads)?;
     let named = |error: io::Error| io::Error::new(error.kind(), format!("{error}: {}", path.display()));
     let (reader, modified) = py.detach(|| {

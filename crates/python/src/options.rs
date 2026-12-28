@@ -10,19 +10,32 @@ pub struct PyLimits(pub Limits);
 #[pymethods]
 impl PyLimits {
     #[new]
-    #[pyo3(signature = (*, max_line_bytes=None, max_decompressed_bytes=None, max_fields=None))]
-    fn new(max_line_bytes: Option<usize>, max_decompressed_bytes: Option<u64>, max_fields: Option<usize>) -> Self {
+    #[pyo3(signature = (*, max_line_bytes=None, max_record_bytes=None, max_decompressed_bytes=None, max_fields=None, max_depth=None))]
+    fn new(
+        max_line_bytes: Option<usize>,
+        max_record_bytes: Option<usize>,
+        max_decompressed_bytes: Option<u64>,
+        max_fields: Option<usize>,
+        max_depth: Option<usize>,
+    ) -> Self {
         let default = Limits::default();
         Self(Limits {
             max_line_bytes: max_line_bytes.unwrap_or(default.max_line_bytes),
+            max_record_bytes: max_record_bytes.unwrap_or(default.max_record_bytes),
             max_decompressed_bytes: max_decompressed_bytes.unwrap_or(default.max_decompressed_bytes),
             max_fields: max_fields.unwrap_or(default.max_fields),
+            max_depth: max_depth.unwrap_or(default.max_depth),
         })
     }
 
     #[getter]
     fn max_line_bytes(&self) -> usize {
         self.0.max_line_bytes
+    }
+
+    #[getter]
+    fn max_record_bytes(&self) -> usize {
+        self.0.max_record_bytes
     }
 
     #[getter]
@@ -35,10 +48,16 @@ impl PyLimits {
         self.0.max_fields
     }
 
+    #[getter]
+    fn max_depth(&self) -> usize {
+        self.0.max_depth
+    }
+
     fn __repr__(&self) -> String {
+        let Limits { max_line_bytes, max_record_bytes, max_decompressed_bytes, max_fields, max_depth } = &self.0;
         format!(
-            "Limits(max_line_bytes={}, max_decompressed_bytes={}, max_fields={})",
-            self.0.max_line_bytes, self.0.max_decompressed_bytes, self.0.max_fields
+            "Limits(max_line_bytes={max_line_bytes}, max_record_bytes={max_record_bytes}, \
+             max_decompressed_bytes={max_decompressed_bytes}, max_fields={max_fields}, max_depth={max_depth})"
         )
     }
 }
@@ -47,7 +66,7 @@ pub fn options(
     format: &str,
     year: Option<i16>,
     tz: Option<&str>,
-    max_fields: usize,
+    limits: &Limits,
     reference_ms: i64,
 ) -> PyResult<Options> {
     let format = match format {
@@ -66,7 +85,15 @@ pub fn options(
             PyValueError::new_err(format!("unknown time zone {name:?}; use a name like Europe/Berlin or +05:30"))
         })?,
     };
-    Ok(Options { format, mixed: false, year, zone, reference_ms, max_fields })
+    Ok(Options {
+        format,
+        mixed: false,
+        year,
+        zone,
+        reference_ms,
+        max_fields: limits.max_fields,
+        max_depth: limits.max_depth,
+    })
 }
 
 /// Milliseconds since 1970, for years no log will see out of range.

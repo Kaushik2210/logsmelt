@@ -1,4 +1,5 @@
 use crate::sink::{Key, Sink};
+use crate::value::{Number, Token, Value};
 use std::convert::Infallible;
 
 /// Writes one compact JSON object. Output never contains a raw control character,
@@ -84,6 +85,61 @@ impl Sink for JsonSink<'_> {
         }
         self.out.push(b']');
         Ok(())
+    }
+
+    fn json<'k>(&mut self, key: impl Into<Key<'k>>, value: Value<'_>) -> Result<(), Infallible> {
+        self.key(key);
+        write_value(self.out, value);
+        Ok(())
+    }
+
+    fn begin_list<'k>(&mut self, key: impl Into<Key<'k>>) -> Result<(), Infallible> {
+        self.key(key);
+        self.out.push(b'[');
+        self.first = true;
+        Ok(())
+    }
+
+    fn item(&mut self) -> Result<(), Infallible> {
+        if !self.first {
+            self.out.push(b',');
+        }
+        self.out.push(b'{');
+        self.first = true;
+        Ok(())
+    }
+
+    fn end_list(&mut self) -> Result<(), Infallible> {
+        self.out.push(b']');
+        self.first = false;
+        Ok(())
+    }
+}
+
+/// Without the spaces between its parts, and escaped like everything else.
+pub fn write_value(out: &mut Vec<u8>, value: Value<'_>) {
+    let mut first = true;
+    for token in value.tokens() {
+        if !first && !matches!(token, Token::EndObject | Token::EndList) {
+            out.push(b',');
+        }
+        first = matches!(token, Token::Object | Token::List | Token::Key(_));
+        match token {
+            Token::Object => out.push(b'{'),
+            Token::EndObject => out.push(b'}'),
+            Token::List => out.push(b'['),
+            Token::EndList => out.push(b']'),
+            Token::Key(name) => {
+                write_string(out, &name);
+                out.push(b':');
+            }
+            Token::Text(text) => write_string(out, &text),
+            Token::Number(Number::Unusual(text)) => write_string(out, text),
+            Token::Number(Number::Int(number)) => write_int(out, number),
+            Token::Number(Number::BigInt(text) | Number::Float(_, text)) => out.extend_from_slice(text.as_bytes()),
+            Token::Flag(flag) => out.extend_from_slice(if flag { b"true" } else { b"false" }),
+            Token::Null => out.extend_from_slice(b"null"),
+        }
     }
 }
 

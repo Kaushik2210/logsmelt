@@ -1,8 +1,8 @@
-//! Reads plain or gzip files as batches of numbered lines, in bounded memory.
+//! Reads plain or gzip files as batches of numbered lines or records, in bounded memory.
 use crate::error::Reason;
+use crate::framing::{Found, Framing};
 use crate::{Format, Line, detect, has_structure};
 use flate2::bufread::MultiGzDecoder;
-use memchr::memchr;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Take};
 use std::ops::Range;
 
@@ -16,19 +16,37 @@ pub struct Limits {
     pub max_line_bytes: usize,
     /// Most data one gzip file may expand to.
     pub max_decompressed_bytes: u64,
+    /// The same for a JSON object: a line that starts with a brace, or a record in a
+    /// CloudTrail file.
+    pub max_record_bytes: usize,
     /// Lines with more key-value fields are reported as errors.
     pub max_fields: usize,
+    /// JSON with more objects and lists inside each other is reported as an error.
+    pub max_depth: usize,
+}
+
+impl Limits {
+    /// Most bytes for a line that starts with `text`.
+    pub fn max_bytes(&self, text: &[u8]) -> usize {
+        if text.starts_with(b"{") { self.max_record_bytes } else { self.max_line_bytes }
+    }
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { max_line_bytes: 64 * 1024, max_decompressed_bytes: 8 * 1024 * 1024 * 1024, max_fields: 1024 }
+        Self {
+            max_line_bytes: 64 * 1024,
+            max_decompressed_bytes: 8 * 1024 * 1024 * 1024,
+            max_record_bytes: 1024 * 1024,
+            max_fields: 10_000,
+            max_depth: 32,
+        }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct RawLine {
-    /// Counted from 1, blank lines included.
+    /// Counted from 1, blank lines included. In a CloudTrail file, the place of the record.
     pub number: u64,
     pub too_long: bool,
     range: Range<usize>,
@@ -79,14 +97,9 @@ enum Source {
 pub struct Reader {
     source: Source,
     limits: Limits,
+    framing: Framing,
     line_number: u64,
     done: bool,
-}
-
-enum Found {
-    Line { too_long: bool, terminated: bool },
-    End,
-    Stopped(Reason),
 }
 
 impl Reader {
@@ -100,7 +113,7 @@ impl Reader {
         } else {
             Source::Plain(plain)
         };
-        Ok(Self { source, limits, line_number: 0, done: false })
+        Ok(Self { source, limits, framing: Framing::new(), line_number: 0, done: false })
     }
 
     /// Returns `None` at the end. Errors are real I/O errors; problems with the
@@ -110,8 +123,8 @@ impl Reader {
         while !self.done && batch.lines.len() < BATCH_LINES && batch.data.len() < BATCH_BYTES {
             let start = batch.data.len();
             let found = match &mut self.source {
-                Source::Plain(input) => next_line(input, &mut batch.data, self.limits.max_line_bytes)?,
-                Source::Gzip(input) => match next_gzip_line(input, &mut batch.data, self.limits.max_line_bytes) {
+                Source::Plain(input) => self.framing.next(input, &mut batch.data, &self.limits)?,
+                Source::Gzip(input) => match next_in_gzip(&mut self.framing, input, &mut batch.data, &self.limits) {
                     Err(error) if is_damage(&error) => Found::Stopped(Reason::CorruptGzip),
                     found => found?,
                 },
@@ -143,43 +156,15 @@ impl Reader {
     }
 }
 
-/// Appends one line to `out` without its newline. Bytes past `max` are dropped as
-/// they are read, so a huge line costs no memory.
-fn next_line(input: &mut impl BufRead, out: &mut Vec<u8>, max: usize) -> io::Result<Found> {
-    let mut length = 0_usize;
-    let mut seen = false;
-    let mut too_long = false;
-    loop {
-        let available = match input.fill_buf() {
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            available => available?,
-        };
-        if available.is_empty() {
-            return Ok(if seen { Found::Line { too_long, terminated: false } } else { Found::End });
-        }
-        seen = true;
-        let newline = memchr(b'\n', available);
-        let part = available.get(..newline.unwrap_or(available.len())).unwrap_or_default();
-        let kept = part.get(..max.saturating_sub(length)).unwrap_or(part);
-        out.extend_from_slice(kept);
-        length = length.saturating_add(kept.len());
-        too_long |= kept.len() < part.len();
-        let used = part.len().saturating_add(usize::from(newline.is_some()));
-        input.consume(used);
-        if newline.is_some() {
-            return Ok(Found::Line { too_long, terminated: true });
-        }
-    }
-}
-
-/// Like `next_line`, but notices when the data ended because of the size limit.
-fn next_gzip_line(
+/// Like `Framing::next`, but notices when the data ended because of the size limit.
+fn next_in_gzip(
+    framing: &mut Framing,
     input: &mut BufReader<Take<MultiGzDecoder<Plain>>>,
     out: &mut Vec<u8>,
-    max: usize,
+    limits: &Limits,
 ) -> io::Result<Found> {
-    let found = next_line(input, out, max)?;
-    let at_end = matches!(found, Found::End | Found::Line { terminated: false, .. });
+    let found = framing.next(input, out, limits)?;
+    let at_end = matches!(found, Found::End | Found::Stopped(_) | Found::Line { terminated: false, .. });
     let capped = input.get_mut();
     if at_end && capped.limit() == 0 && capped.get_mut().read(&mut [0; 1])? > 0 {
         return Ok(Found::Stopped(Reason::DecompressedTooLarge));

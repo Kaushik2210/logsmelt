@@ -1,3 +1,5 @@
+use crate::value::Value;
+
 /// Name of an output field.
 #[derive(Debug, Clone, Copy)]
 pub enum Key<'a> {
@@ -28,4 +30,10 @@ pub trait Sink {
         key: impl Into<Key<'k>>,
         values: &mut dyn Iterator<Item = &'v str>,
     ) -> Result<(), Self::Error>;
+    /// A value the log gave as JSON.
+    fn json<'k>(&mut self, key: impl Into<Key<'k>>, value: Value<'_>) -> Result<(), Self::Error>;
+    /// Starts a list of objects. Each one starts with `item` and stops with `end`.
+    fn begin_list<'k>(&mut self, key: impl Into<Key<'k>>) -> Result<(), Self::Error>;
+    fn item(&mut self) -> Result<(), Self::Error>;
+    fn end_list(&mut self) -> Result<(), Self::Error>;
 }

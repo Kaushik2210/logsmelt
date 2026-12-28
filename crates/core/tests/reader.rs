@@ -131,3 +131,118 @@ fn a_file_without_a_clear_majority_has_no_single_format() {
     assert_eq!(detected(&format!("{ACCESS}{KERNEL}")), None);
     assert_eq!(detected(&format!("{NEW}hello\nworld\n")), None);
 }
+
+/// Records of a CloudTrail file, https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-log-file-examples.html
+fn records(data: &str) -> Vec<(u64, String, bool)> {
+    lines(&read_all(data.as_bytes().to_vec(), Limits::default()))
+}
+
+#[test]
+fn a_cloudtrail_file_is_read_record_by_record() {
+    let expected = [line(1, r#"{"a":"},{\"]"}"#), line(2, r#"{"b":[{},[1,2]]}"#)];
+    assert_eq!(records(r#"{"Records":[{"a":"},{\"]"},{"b":[{},[1,2]]}]}"#), expected);
+    assert_eq!(records(" {\n \"Records\" : [\r\n {\"a\":\"},{\\\"]\"} ,\n{\"b\":[{},[1,2]]}\n ]\n}\n"), expected);
+    // A record may take several lines, which stay as they are.
+    assert_eq!(records("{\"Records\":[{\n  \"a\": 1\n}]}"), [line(1, "{\n  \"a\": 1\n}")]);
+    assert_eq!(records(r#"{"Records":[]}"#), []);
+    // Several files after each other, as zcat leaves them.
+    let twice = "{\"Records\":[1,2]}\n{\"Records\":[3]}{\"Records\":[4]}";
+    assert_eq!(records(twice), [line(1, "1"), line(2, "2"), line(3, "3"), line(4, "4")]);
+}
+
+#[test]
+fn records_do_not_depend_on_how_the_data_arrives() {
+    struct Drip(Vec<u8>);
+    impl std::io::Read for Drip {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() || buffer.is_empty() {
+                return Ok(0);
+            }
+            buffer[0] = self.0.remove(0);
+            Ok(1)
+        }
+    }
+    let data = "{ \"Records\": [{\"a\":\"\\\\\"}, {\"b\":\"\\\"]}\"} ]} \n rest\n";
+    let mut reader = Reader::new(Drip(data.as_bytes().to_vec()), Limits::default()).unwrap();
+    let batch = reader.next_batch().unwrap().unwrap();
+    assert_eq!(lines(&[batch]), records(data));
+    assert_eq!(records(data).len(), 3);
+}
+
+#[test]
+fn json_lines_and_other_json_stay_lines() {
+    let text = "{\"eventVersion\":\"1.11\"}\n{\"Records\":1}\n{\"Records\"";
+    assert_eq!(
+        records(text),
+        [line(1, "{\"eventVersion\":\"1.11\"}"), line(2, "{\"Records\":1}"), line(3, "{\"Records\"")]
+    );
+    assert_eq!(records("{\n\n\"Recorded\":[]}"), [line(1, "{"), line(3, "\"Recorded\":[]}")]);
+    // What follows the list is not lost.
+    assert_eq!(records("{\"Records\":[1],\"x\":2}\ny"), [line(1, "1"), line(2, ",\"x\":2}"), line(3, "y")]);
+    assert_eq!(records("{\"Records\":[1]}\n\n y\nz"), [line(1, "1"), line(2, "y"), line(3, "z")]);
+    let spaces = format!("{{{}\"Records\":[1]}}", " ".repeat(5000));
+    assert_eq!(records(&spaces), [line(1, &spaces)]);
+}
+
+#[test]
+fn gaps_in_the_list_are_counted_and_junk_is_kept() {
+    let batches = read_all(br#"{"Records":[,1,,"a,]" x,}]}"#.to_vec(), Limits::default());
+    assert_eq!(lines(&batches), [line(2, "1"), line(4, r#""a,]" x"#), line(5, "}")]);
+    assert_eq!(batches[0].blank_lines, 2);
+    assert_eq!(read_all(br#"{"Records":[1,]}"#.to_vec(), Limits::default())[0].blank_lines, 1);
+}
+
+#[test]
+fn a_cloudtrail_file_that_ends_early_says_so() {
+    for (data, count, raw) in [
+        (r#"{"Records":[1,{"a":"#, 1, r#"{"a":"#),
+        (r#"{"Records":[1,"#, 1, ""),
+        (r#"{"Records":[1"#, 0, "1"),
+        (r#"{"Records":["#, 0, ""),
+        (r#"{"Records":[1]"#, 1, ""),
+        (r#"{"Records":[{"a":"\"#, 0, r#"{"a":"\"#),
+    ] {
+        let batches = read_all(data.as_bytes().to_vec(), Limits::default());
+        let batch = batches.last().unwrap();
+        assert_eq!(batch.lines.len(), count, "{data}");
+        let stop = batch.stop.as_ref().unwrap();
+        assert_eq!(
+            (stop.reason, stop.line_number, stop.raw.as_slice()),
+            (Reason::CutShort, count as u64 + 1, raw.as_bytes())
+        );
+    }
+}
+
+#[test]
+fn a_long_record_is_cut_and_the_next_one_still_read() {
+    let limits = Limits { max_record_bytes: 10, max_line_bytes: 5, ..Limits::default() };
+    let data = format!(r#"{{"Records":[{{"a":"{}]}},"}},{{"b":1}}]}}"#, "x".repeat(1_000_000));
+    assert_eq!(
+        lines(&read_all(data.into_bytes(), limits.clone())),
+        [(1, r#"{"a":"xxxx"#.into(), true), line(2, r#"{"b":1}"#)]
+    );
+    // JSON lines have the same limit, other lines their own.
+    let batches = read_all(b"{12345678}\n{123456789}\n12345\n123456".to_vec(), limits);
+    assert_eq!(
+        lines(&batches),
+        [line(1, "{12345678}"), (2, "{123456789".into(), true), line(3, "12345"), (4, "12345".into(), true)]
+    );
+}
+
+#[test]
+fn compressed_records_obey_the_total_limit() {
+    let data = gzip(format!(r#"{{"Records":[{}{{}}]}}"#, "{},".repeat(999)).as_bytes());
+    assert_eq!(lines(&read_all(data.clone(), Limits::default())).len(), 1000);
+    let batches = read_all(data, Limits { max_decompressed_bytes: 12 + 9, ..Limits::default() });
+    assert_eq!(lines(&batches).len(), 3);
+    assert_eq!(batches.last().unwrap().stop.as_ref().unwrap().reason, Reason::DecompressedTooLarge);
+}
+
+#[test]
+fn a_large_cloudtrail_file_stays_in_bounded_batches() {
+    let record = format!(r#"{{"a":"{}"}}"#, "x".repeat(2000));
+    let data = format!(r#"{{"Records":[{}{record}]}}"#, format!("{record},").repeat(20_000));
+    let batches = read_all(data.into_bytes(), Limits::default());
+    assert!(batches.len() > 5);
+    assert_eq!(lines(&batches).last().unwrap().0, 20_001);
+}

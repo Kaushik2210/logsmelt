@@ -1,3 +1,4 @@
+use crate::cloudtrail::Trail;
 use crate::combined::{Http, Url};
 use crate::header::Header;
 use crate::json::JsonSink;
@@ -18,6 +19,9 @@ pub enum Class {
     SshActivity,
     HttpActivity,
     NetworkActivity,
+    ApiActivity,
+    UserManagement,
+    GroupManagement,
 }
 
 impl Class {
@@ -28,13 +32,17 @@ impl Class {
             Class::SshActivity => 4007,
             Class::HttpActivity => 4002,
             Class::NetworkActivity => 4001,
+            Class::ApiActivity => 6003,
+            Class::UserManagement => 3007,
+            Class::GroupManagement => 3006,
         }
     }
 
     pub fn category_uid(self) -> i64 {
         match self {
             Class::Base => 0,
-            Class::Authentication => 3,
+            Class::Authentication | Class::UserManagement | Class::GroupManagement => 3,
+            Class::ApiActivity => 6,
             Class::SshActivity | Class::HttpActivity | Class::NetworkActivity => 4,
         }
     }
@@ -168,14 +176,14 @@ impl Warnings {
 pub struct Event<'a> {
     pub class: Class,
     pub activity_id: i64,
-    /// `Event::code`, `product`, `message` and `status_detail` cover every format.
+    /// `Event::code`, `product`, `message`, `status_code` and `status_detail` cover every format.
     pub(crate) code: &'static str,
     pub(crate) product: &'a str,
     pub time: EventTime<'a>,
     pub severity_id: i64,
     pub facility: Option<u8>,
     pub status: Option<Status<'a>>,
-    pub status_code: Option<&'a str>,
+    pub(crate) status_code: Option<&'a str>,
     pub(crate) status_detail: Option<&'a str>,
     pub(crate) message: &'a str,
     pub raw: &'a str,
@@ -185,7 +193,8 @@ pub struct Event<'a> {
     pub device_ip: Option<&'a str>,
     pub program: Option<&'a str>,
     pub pid: Option<&'a str>,
-    pub user: User<'a>,
+    /// `Event::user` covers every format.
+    pub(crate) user: User<'a>,
     /// Who acted, for messages about accounts. `Event::actor` covers every class.
     pub actor: User<'a>,
     pub src: Endpoint<'a>,
@@ -201,11 +210,12 @@ pub struct Event<'a> {
     /// Fields that have no place in the OCSF class.
     pub extra: Vec<(&'static str, &'a str)>,
     pub structured_data: StructuredData<'a>,
-    /// Version of the syslog protocol, CEF or LEEF, if the line says so.
+    /// Version of the syslog protocol, CEF, LEEF or CloudTrail, if the line says so.
     pub log_version: Option<&'a str>,
     pub http: Option<Box<Http<'a>>>,
     /// What the product said, for CEF and LEEF.
     pub wrapped: Option<Box<Wrapped<'a>>>,
+    pub trail: Option<Box<Trail<'a>>>,
     pub warnings: Warnings,
 }
 
@@ -245,6 +255,7 @@ impl<'a> Event<'a> {
             log_version: None,
             http: None,
             wrapped: None,
+            trail: None,
             warnings: Warnings {
                 invalid_utf8: line.invalid_bytes().is_some(),
                 control_characters: has_control(line.text()),
@@ -262,14 +273,22 @@ impl<'a> Event<'a> {
     }
 
     pub fn actor(&self) -> User<'_> {
-        match (&self.http, &self.wrapped) {
-            (Some(http), _) => http.user(),
-            (_, Some(wrapped)) => wrapped.user(),
+        match (&self.http, &self.wrapped, &self.trail) {
+            (Some(http), ..) => http.user(),
+            (_, Some(wrapped), _) => wrapped.user(),
+            (.., Some(trail)) => trail.identity.user(),
             _ => self.actor,
         }
     }
 
+    pub fn user(&self) -> User<'_> {
+        self.trail.as_ref().map_or(self.user, |trail| trail.user(self.class))
+    }
+
     pub fn code(&self) -> Option<&str> {
+        if let Some(trail) = &self.trail {
+            return trail.event_type.as_deref();
+        }
         match &self.wrapped {
             Some(wrapped) => (!wrapped.event_id.is_empty()).then_some(wrapped.event_id.as_ref()),
             None => Some(self.code),
@@ -280,25 +299,47 @@ impl<'a> Event<'a> {
         match &self.wrapped {
             Some(wrapped) if wrapped.product.is_empty() => "unknown",
             Some(wrapped) => &wrapped.product,
+            None if self.trail.is_some() => "CloudTrail",
             None => self.product,
         }
     }
 
+    pub fn vendor(&self) -> Option<&str> {
+        match &self.wrapped {
+            Some(wrapped) => Some(wrapped.vendor.as_ref()).filter(|name| !name.is_empty()),
+            None => self.trail.as_ref().map(|_| "AWS"),
+        }
+    }
+
     pub fn message(&self) -> &str {
+        if let Some(trail) = &self.trail {
+            return trail.message();
+        }
         self.wrapped.as_ref().map_or(self.message, |wrapped| wrapped.name.as_ref())
     }
 
+    pub fn status_code(&self) -> Option<&str> {
+        self.trail.as_ref().map_or(self.status_code, |trail| trail.error_code.as_deref())
+    }
+
     pub fn status_detail(&self) -> Option<&str> {
+        if let Some(trail) = &self.trail {
+            return trail.error_message.as_deref();
+        }
         self.wrapped.as_ref().map_or(self.status_detail, |wrapped| wrapped.reason.as_deref())
     }
 
     /// Only for activities without a number in OCSF.
-    pub fn activity_name(&self) -> Option<&'a str> {
-        self.http.as_ref()?.other_method()
+    pub fn activity_name(&self) -> Option<&str> {
+        match &self.trail {
+            Some(trail) => trail.activity_name(),
+            None => self.http.as_ref()?.other_method(),
+        }
     }
 
     fn log_format(&self) -> &'static str {
         match (&self.http, &self.wrapped) {
+            _ if self.trail.is_some() => "cloudtrail",
             (_, Some(wrapped)) => wrapped.format,
             (None, _) => "syslog",
             (Some(http), _) if http.common => "common",
@@ -367,7 +408,7 @@ impl<'a> Event<'a> {
             sink.int("status_id", status.id())?;
             sink.text("status", status.name())?;
         }
-        optional(sink, "status_code", self.status_code)?;
+        optional(sink, "status_code", self.status_code())?;
         optional(sink, "status_detail", self.status_detail())?;
         if let Some(count) = self.count {
             sink.int("count", count.into())?;
@@ -382,7 +423,7 @@ impl<'a> Event<'a> {
             sink.int("type_id", 0)?;
             sink.end()?;
         }
-        if self.actor() != User::default() {
+        if self.trail.is_none() && self.actor() != User::default() {
             sink.begin("actor")?;
             self.actor().write("user", sink)?;
             sink.end()?;
@@ -411,6 +452,9 @@ impl<'a> Event<'a> {
         if let Some(wrapped) = &self.wrapped {
             wrapped.write(sink)?;
         }
+        if let Some(trail) = &self.trail {
+            trail.write(self.class, sink)?;
+        }
         sink.text("raw_data", self.raw)?;
         sink.begin("unmapped")?;
         self.write_unmapped(sink)?;
@@ -420,17 +464,25 @@ impl<'a> Event<'a> {
     fn write_metadata<S: Sink>(&self, sink: &mut S) -> Result<(), S::Error> {
         sink.begin("metadata")?;
         sink.text("version", OCSF_VERSION)?;
-        // The profiles that `device` and `actor`, and `action`, belong to.
-        let host = !self.device().is_empty() || self.actor() != User::default();
+        // The profiles that `device` and `actor`, `action`, and `cloud` belong to.
+        let cloud = self.trail.is_some();
+        let host = match &self.trail {
+            // The API classes have an actor of their own.
+            Some(trail) => self.class == Class::Base && trail.identity.is_actor(),
+            None => !self.device().is_empty() || self.actor() != User::default(),
+        };
         let control = self.wrapped.as_ref().is_some_and(|wrapped| wrapped.action().is_some());
-        if host || control {
-            let names = [host.then_some("host"), control.then_some("security_control")];
+        if host || control || cloud {
+            let names = [host.then_some("host"), control.then_some("security_control"), cloud.then_some("cloud")];
             sink.list("profiles", &mut names.into_iter().flatten())?;
         }
         sink.begin("product")?;
         sink.text("name", self.product())?;
         if let Some(wrapped) = &self.wrapped {
             wrapped.write_product(sink)?;
+        }
+        if let Some(trail) = &self.trail {
+            trail.write_product(sink)?;
         }
         sink.end()?;
         optional(sink, "event_code", self.code())?;
@@ -445,6 +497,9 @@ impl<'a> Event<'a> {
         if let Some(wrapped) = &self.wrapped {
             wrapped.write_metadata(sink)?;
         }
+        if let Some(trail) = &self.trail {
+            trail.write_metadata(sink)?;
+        }
         sink.end()
     }
 
@@ -455,6 +510,9 @@ impl<'a> Event<'a> {
         }
         if let Some(wrapped) = &self.wrapped {
             wrapped.write_unmapped(sink)?;
+        }
+        if let Some(trail) = &self.trail {
+            trail.write_unmapped(sink)?;
         }
         if !self.structured_data.is_empty() {
             sink.begin("structured_data")?;

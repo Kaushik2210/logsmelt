@@ -17,9 +17,11 @@
 
 mod authlog;
 mod cef;
+mod cloudtrail;
 mod combined;
 mod error;
 mod event;
+mod framing;
 mod header;
 mod json;
 mod leef;
@@ -29,10 +31,12 @@ mod rfc5424;
 mod scan;
 mod sink;
 mod time;
+mod value;
 mod wrapped;
 
 use time::Stamp;
 
+pub use cloudtrail::{Identity, Source, Trail};
 pub use combined::{Http, Url};
 pub use error::{ParseError, Reason};
 pub use event::{Class, Endpoint, Event, OCSF_VERSION, Status, User, Warnings};
@@ -42,6 +46,7 @@ pub use reader::{Limits, RawBatch, RawLine, Reader, Stop};
 pub use rfc5424::StructuredData;
 pub use sink::{Key, Sink};
 pub use time::{EventTime, Inferred, Zone};
+pub use value::{Number, Token, Value};
 pub use wrapped::Wrapped;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,11 +60,20 @@ pub enum Format {
     Cef,
     /// IBM Log Event Extended Format, with or without a syslog header.
     Leef,
+    /// Records of AWS CloudTrail, which are JSON objects.
+    CloudTrail,
 }
 
 impl Format {
-    pub const ALL: [Format; 6] =
-        [Format::AuthLog, Format::Syslog3164, Format::Syslog5424, Format::Combined, Format::Cef, Format::Leef];
+    pub const ALL: [Format; 7] = [
+        Format::AuthLog,
+        Format::Syslog3164,
+        Format::Syslog5424,
+        Format::Combined,
+        Format::Cef,
+        Format::Leef,
+        Format::CloudTrail,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -69,6 +83,7 @@ impl Format {
             Format::Combined => "combined",
             Format::Cef => "cef",
             Format::Leef => "leef",
+            Format::CloudTrail => "cloudtrail",
         }
     }
 
@@ -93,18 +108,14 @@ pub struct Options {
     pub reference_ms: i64,
     /// Most key-value fields one line may hold.
     pub max_fields: usize,
+    /// Most objects and lists inside each other, for JSON.
+    pub max_depth: usize,
 }
 
 impl Options {
     pub fn new(reference_ms: i64) -> Self {
-        Self {
-            format: None,
-            mixed: false,
-            year: None,
-            zone: Zone::AssumedUtc,
-            reference_ms,
-            max_fields: Limits::default().max_fields,
-        }
+        let Limits { max_fields, max_depth, .. } = Limits::default();
+        Self { format: None, mixed: false, year: None, zone: Zone::AssumedUtc, reference_ms, max_fields, max_depth }
     }
 }
 
@@ -118,6 +129,9 @@ pub enum Outcome<'a> {
 /// Returns the format only when the line's structure identifies it.
 pub fn detect(line: &Line<'_>) -> Option<Format> {
     let text = line.text();
+    if cloudtrail::starts(text) {
+        return cloudtrail::recognises(text).then_some(Format::CloudTrail);
+    }
     if let Some(format) = wrapped_format(text) {
         return Some(format);
     }
@@ -159,6 +173,7 @@ pub fn has_structure(line: &Line<'_>, format: Format) -> bool {
         Format::Syslog5424 => is_rfc5424(line.text()),
         Format::Combined => combined::parse(line.text()).is_ok(),
         Format::Cef | Format::Leef => wrapped_format(line.text()) == Some(format),
+        Format::CloudTrail => cloudtrail::recognises(line.text()),
     }
 }
 
@@ -168,7 +183,9 @@ pub fn parse_line<'a>(line: &'a Line<'a>, options: &Options) -> Outcome<'a> {
     if text.is_empty() {
         return Outcome::Error(ParseError::new(Reason::EmptyLine));
     }
-    if text.contains('\n') {
+    // JSON does not allow a line ending inside a string, so none can hide in one.
+    let may_be_json = matches!(options.format, None | Some(Format::CloudTrail)) && cloudtrail::starts(text);
+    if text.contains('\n') && !may_be_json {
         return Outcome::Error(ParseError::new(Reason::EmbeddedNewline));
     }
     let detected = |failure| match detect(line) {
@@ -226,6 +243,7 @@ fn parse_as<'a>(format: Format, line: &'a Line<'a>, options: &Options) -> Result
             let time = access.time(options).ok_or(Reason::BadTimestamp)?;
             Ok(access.event(line, time))
         }
+        Format::CloudTrail => cloudtrail::parse(text, line, options),
         Format::Cef | Format::Leef => {
             let prefix = if format == Format::Cef { "CEF:" } else { "LEEF:" };
             if text.starts_with(prefix) {
