@@ -8,7 +8,7 @@ description = "Turn security logs into OCSF events, fast and without trusting th
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT OR Apache-2.0"
-license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
+license-files = ["LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-LICENSES.txt"]
 dynamic = ["version"]
 keywords = ["security", "logs", "ocsf", "siem", "sshd"]
 classifiers = [
@@ -20,6 +20,11 @@ classifiers = [
   "Topic :: System :: Logging",
   "Typing :: Typed",
 ]
+
+[project.urls]
+Repository = "https://github.com/Kaushik2210/logsmelt"
+Changelog = "https://github.com/Kaushik2210/logsmelt/blob/main/CHANGELOG.md"
+Issues = "https://github.com/Kaushik2210/logsmelt/issues"
 
 [project.scripts]
 logsmelt = "logsmelt.cli:main"
@@ -55,6 +60,7 @@ select = ["E", "F", "I", "B", "UP", "SIM", "S", "RUF"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S"]
+"tools/*" = ["S"]
 "bench/*" = ["S"]
 
 [tool.mypy]

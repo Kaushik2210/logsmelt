@@ -2,14 +2,14 @@
 
 Turns security logs into [OCSF](https://schema.ocsf.io/1.10.0/) 1.10.0 events. The parser is written in Rust and used from Python. It assumes that whoever wrote the log may be attacking you.
 
-**Status: early.** It reads Linux `auth.log`, general syslog, nginx and Apache access logs, CEF, LEEF and AWS CloudTrail, and is not on PyPI yet.
+**Status: early.** It reads Linux `auth.log`, general syslog, nginx and Apache access logs, CEF, LEEF and AWS CloudTrail. Most of that has only been tested on synthetic logs; see [Limitations](#limitations).
 
 ## Quickstart
 
-Needs Python 3.11 or newer, and [Rust](https://rustup.rs) 1.88 or newer to build.
+Needs Python 3.11 or newer. There are wheels for Linux with glibc (x86-64, ARM64), macOS and Windows (x86-64). Elsewhere, pip builds it from source, which needs [Rust](https://rustup.rs) 1.88 or newer.
 
 ```console
-$ pip install .
+$ pip install logsmelt
 $ logsmelt parse /var/log/auth.log --out events.jsonl --errors errors.jsonl
 ```
 
@@ -148,4 +148,6 @@ $ cargo +nightly fuzz run forged_address    # Linux; also: line, syslog5424, com
 
 Golden events are checked with [ocsf-toolkit](https://github.com/ocsf/ocsf-toolkit/releases/tag/v0.9.0). Put it on your `PATH` or set `OCSF_TOOLKIT`; without it that test is skipped. After an intended change in output, run `python tests/test_golden.py` and review the diff.
 
-[DESIGN.md](DESIGN.md) explains the choices. Licensed under MIT or Apache-2.0, at your option. The OCSF schema in `tests/schema` is Apache-2.0.
+After changing a Rust dependency, run `python tools/notices.py`.
+
+[DESIGN.md](https://github.com/Kaushik2210/logsmelt/blob/main/DESIGN.md) explains the choices. Licensed under MIT or Apache-2.0, at your option. `THIRD-PARTY-LICENSES.txt` covers the Rust crates inside the wheels. The OCSF schema in `tests/schema` is Apache-2.0.
