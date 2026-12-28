@@ -58,7 +58,8 @@ jobs:
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-fuzz@0.13.2
-      - run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=60 -max_len=4096
+      # The prebuilt cargo-fuzz would pick its own target, musl, where sanitizers do not work.
+      - run: cargo +nightly fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} -- -max_total_time=60 -max_len=4096
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
