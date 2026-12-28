@@ -517,9 +517,11 @@ impl Url<'_> {
     }
 }
 
-/// Tabs are common in logs and harmless.
+/// Tabs are common in logs and harmless. The second range, C1, holds a terminal escape
+/// of its own: U+009B means the same as ESC and a bracket.
 pub fn has_control(text: &str) -> bool {
     text.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        || !text.is_ascii() && text.chars().any(|c| matches!(c, '\u{80}'..='\u{9f}'))
 }
 
 fn optional<S: Sink>(sink: &mut S, key: &'static str, value: Option<&str>) -> Result<(), S::Error> {

@@ -262,3 +262,12 @@ fn every_prefix_of_a_leef_line_is_handled() {
         }
     }
 }
+
+#[test]
+fn control_characters_beyond_ascii_are_flagged() {
+    // U+009B starts a terminal escape sequence on its own.
+    let line = format!("{HEAD}Invalid user a\u{9b}2J from 203.0.113.9 port 1");
+    assert_eq!(event(&line)["unmapped"]["parse_warnings"], serde_json::json!(["control_characters"]));
+    let line = format!("{HEAD}Invalid user é\u{a0} from 203.0.113.9 port 1");
+    assert_eq!(event(&line)["unmapped"].get("parse_warnings"), None);
+}
