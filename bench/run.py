@@ -1,10 +1,12 @@
 """Speed and peak memory against slogparse and a plain regex.
 
-    python bench/run.py [--format authlog|syslog3164|syslog5424|combined|cef|leef] [--slogparse DIR]
+    python bench/run.py [--format authlog|syslog3164|syslog5424|combined|cef|leef|cloudtrail] [--slogparse DIR]
 
 DIR is a checkout of https://github.com/cwccie/slogparse (it is not on PyPI).
 Each case runs in its own process, so peak memory belongs to that case. Every
-tool reads the same file line by line or batch by batch and keeps nothing.
+tool reads the same file line by line or batch by batch and keeps nothing. No
+regex can read CloudTrail's nested JSON, so there Python's json module takes its
+place, which has to load the whole file.
 """
 
 import argparse
@@ -129,6 +131,11 @@ def with_message(fields):
     return fields
 
 
+def json_records(path):
+    with open(path, encoding="utf8") as file:
+        yield from json.load(file)["Records"]
+
+
 def text_lines(path):
     with open(path, encoding="utf8") as file:
         for line in file:
@@ -155,8 +162,9 @@ def logsmelt_case(output, threads):
 def regex_case(as_json):
     def run(path, sink):
         events = 0
-        for line in text_lines(path):
-            event = regex_dict(line)
+        cloudtrail = path.endswith("cloudtrail.log")
+        for line in json_records(path) if cloudtrail else text_lines(path):
+            event = line if cloudtrail else regex_dict(line)
             if event is not None:
                 events += 1
                 if as_json:
@@ -224,7 +232,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--slogparse", type=Path)
     parser.add_argument(
-        "--format", choices=("authlog", "syslog3164", "syslog5424", "combined", "cef", "leef"), default="authlog"
+        "--format",
+        choices=("authlog", "syslog3164", "syslog5424", "combined", "cef", "leef", "cloudtrail"),
+        default="authlog",
     )
     parser.add_argument("--lines", type=int, default=600_000, help="for logsmelt; slower tools get fewer")
     parser.add_argument("--child", nargs=3, help=argparse.SUPPRESS)
@@ -249,15 +259,16 @@ def main():
             # Enough lines for seconds of work each, without waiting minutes for the slow ones.
             share = 25 if name.startswith("slogparse") else 5 if name.startswith("regex") or "dicts" in name else 1
             count = args.lines // share
-            path = Path(folder) / f"{count}.log"
+            path = Path(folder) / f"{count}-{args.format}.log"
             if not path.exists():
                 subprocess.run([sys.executable, HERE / "make_log.py", path, str(count), args.format], check=True)
             command = [sys.executable, __file__, "--child", name, str(path), "5" if share < 25 else "3"]
             result = json.loads(subprocess.run(command, check=True, capture_output=True, env=environment).stdout)
             speeds = sorted(count / seconds for seconds in result["times"])
             assert result["events"] == count, (name, result["events"])
+            label = name.replace("regex", "json module") if args.format == "cloudtrail" else name
             print(
-                f"| {name} | {count:,} | {statistics.median(speeds):,.0f} | {speeds[0]:,.0f} to {speeds[-1]:,.0f} "
+                f"| {label} | {count:,} | {statistics.median(speeds):,.0f} | {speeds[0]:,.0f} to {speeds[-1]:,.0f} "
                 f"| {result['peak'] / 1e6:.0f} MB | {(result['peak'] - result['ready']) / 1e6:.0f} MB |",
                 flush=True,
             )

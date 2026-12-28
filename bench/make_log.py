@@ -1,8 +1,9 @@
 """Writes a synthetic log. Same arguments, same bytes.
 
-python bench/make_log.py PATH COUNT [authlog|syslog3164|syslog5424|combined|cef|leef]
+python bench/make_log.py PATH COUNT [authlog|syslog3164|syslog5424|combined|cef|leef|cloudtrail]
 """
 
+import json
 import random
 import sys
 from pathlib import Path
@@ -135,6 +136,78 @@ def leef(count: int):
         )
 
 
+def cloudtrail(count: int):
+    """An account where a deployment role does most of the work, as one file."""
+    rng = random.Random(7)
+    account = "111122223333"
+    alice = {
+        "type": "IAMUser",
+        "principalId": "AIDAEXAMPLEALICE",
+        "arn": f"arn:aws:iam::{account}:user/alice",
+        "accountId": account,
+        "accessKeyId": "AKIAEXAMPLEALICE",
+        "userName": "alice",
+    }
+    role = {
+        "type": "AssumedRole",
+        "principalId": "AROAEXAMPLE:deploy",
+        "arn": f"arn:aws:sts::{account}:assumed-role/Deploy/deploy",
+        "accountId": account,
+        "accessKeyId": "ASIAEXAMPLE",
+        "sessionContext": {
+            "sessionIssuer": {
+                "type": "Role",
+                "principalId": "AROAEXAMPLE",
+                "arn": f"arn:aws:iam::{account}:role/Deploy",
+                "accountId": account,
+                "userName": "Deploy",
+            },
+            "attributes": {"creationDate": "2026-12-24T00:00:00Z", "mfaAuthenticated": "false"},
+        },
+    }
+    tls = {"tlsVersion": "TLSv1.3", "cipherSuite": "TLS_AES_128_GCM_SHA256", "clientProvidedHostHeader": "aws.example"}
+    yield '{"Records":['
+    for i in range(count):
+        object_name = {"bucketName": f"data-{i % 40}", "key": f"2026/{i}.parquet"}
+        filters = {"filterSet": {"items": [{"name": "tag:env", "valueSet": {"items": [{"value": "prod"}]}}]}}
+        policy = {"userName": f"user{i % 50}", "policyArn": "arn:aws:iam::aws:policy/ReadOnlyAccess"}
+        login = {"LoginTo": "https://console.aws.amazon.com/console/home", "MobileVersion": "No", "MFAUsed": "Yes"}
+        kinds = [
+            (40, role, "s3", "GetObject", object_name, None, {"bytesTransferredOut": i, "SignatureVersion": "SigV4"}),
+            (30, role, "ec2", "DescribeInstances", {"instancesSet": {}, **filters}, None, None),
+            (15, role, "s3", "PutObject", object_name, {"x-amz-server-side-encryption": "AES256"}, None),
+            (10, alice, "iam", "AttachUserPolicy", policy, None, None),
+            (5, alice, "signin", "ConsoleLogin", None, {"ConsoleLogin": "Success"}, login),
+        ]  # fmt: skip
+        _, identity, service, name, request, response, extra = rng.choices(kinds, [weight for weight, *_ in kinds])[0]
+        seconds = i // 10
+        clock = f"{seconds // 3600 % 24:02}:{seconds // 60 % 60:02}:{seconds % 60:02}"
+        record = {
+            "eventVersion": "1.11",
+            "userIdentity": identity,
+            "eventTime": f"2026-12-24T{clock}Z",
+            "eventSource": f"{service}.amazonaws.com",
+            "eventName": name,
+            "awsRegion": "eu-west-1",
+            "sourceIPAddress": f"203.0.113.{rng.randrange(1, 255)}",
+            "userAgent": "[aws-cli/2.30.1 md/awscrt#0.27 ua/2.1 os/linux#6.8 md/arch#x86_64 lang/python#3.13]",
+            "requestParameters": request,
+            "responseElements": response,
+            "requestID": f"{rng.getrandbits(64):016X}",
+            "eventID": f"{rng.getrandbits(32):08x}-0000-4000-8000-{i:012x}",
+            "readOnly": name.startswith(("Get", "Describe")),
+            "eventType": "AwsConsoleSignIn" if service == "signin" else "AwsApiCall",
+            "managementEvent": service != "s3",
+            "recipientAccountId": account,
+            "eventCategory": "Data" if service == "s3" else "Management",
+            "tlsDetails": tls,
+        }
+        if extra:
+            record["additionalEventData"] = extra
+        yield ("," if i else "") + json.dumps(record, separators=(",", ":"))
+    yield "]}"
+
+
 FORMATS = {
     "authlog": authlog,
     "syslog3164": lambda count: syslog(count, new=False),
@@ -142,6 +215,7 @@ FORMATS = {
     "combined": combined,
     "cef": cef,
     "leef": leef,
+    "cloudtrail": cloudtrail,
 }
 
 
