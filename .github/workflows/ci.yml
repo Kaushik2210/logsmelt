@@ -25,6 +25,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
       - run: cargo fmt --all --check
+      - run: python3 tools/notices.py --check
       - run: cargo clippy --workspace --all-targets --locked
       - run: cargo test -p logsmelt-core --locked
 
@@ -90,37 +91,8 @@ jobs:
           echo "OCSF_TOOLKIT=$(find "$RUNNER_TEMP/ocsf" -type f -name 'ocsf-toolkit*' | head -1)" >> "$GITHUB_ENV"
       - run: python -m pytest
       - if: runner.os == 'Linux'
-        run: ruff check . && ruff format --check python tests bench && mypy
+        run: ruff check . && ruff format --check python tests bench tools && mypy
 
   wheels:
     if: github.event_name != 'schedule'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-latest, target: x86_64 }
-          - { os: ubuntu-24.04-arm, target: aarch64 }
-          - { os: macos-latest, target: universal2-apple-darwin }
-          - { os: windows-latest, target: x64 }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.11"
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          maturin-version: v1.17.0
-          target: ${{ matrix.target }}
-          manylinux: auto
-          args: --release --locked --out dist
-      - name: Try the wheel outside the source tree
-        shell: bash
-        run: |
-          python -m pip install dist/*.whl
-          cp tests/golden/authlog/sshd.log "$RUNNER_TEMP/" && cd "$RUNNER_TEMP"
-          logsmelt parse sshd.log --out events.jsonl
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wheels-${{ matrix.target }}
-          path: dist
+    uses: ./.github/workflows/wheels.yml

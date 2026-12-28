@@ -1,0 +1,74 @@
+# Started by hand only. By default it builds the packages and publishes nothing.
+#
+# To release:
+# 1. Once: on PyPI (and TestPyPI), add a pending publisher for the project logsmelt,
+#    the workflow release.yml and the environment pypi (or testpypi).
+# 2. Put the release date in CHANGELOG.md, push, and wait for CI to pass.
+# 3. Run this workflow with testpypi, try that package, then run it with pypi.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, as in Cargo.toml
+        required: true
+        type: string
+      publish_to:
+        description: Where to upload the packages. A version can never be uploaded twice.
+        required: true
+        type: choice
+        options: [nowhere, testpypi, pypi]
+        default: nowhere
+
+concurrency: release
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    env:
+      VERSION: ${{ inputs.version }}
+      PUBLISH_TO: ${{ inputs.publish_to }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Check the version and the changelog
+        run: |
+          if [ "$PUBLISH_TO" = pypi ]; then dated=--dated; else dated=; fi
+          python tools/check_release.py "$VERSION" $dated
+      - name: Require main, and a CI run that passed for this commit
+        if: inputs.publish_to != 'nowhere'
+        run: |
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "Releases come from main, not $GITHUB_REF"; exit 1; }
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&status=success" --jq .total_count)
+          [ "$passed" -gt 0 ] || { echo "CI has not passed for $GITHUB_SHA"; exit 1; }
+
+  packages:
+    needs: check
+    uses: ./.github/workflows/wheels.yml
+
+  publish:
+    needs: packages
+    if: inputs.publish_to != 'nowhere'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.publish_to }}
+    permissions:
+      id-token: write # Trusted Publishing: PyPI identifies this workflow, so there is no token to store
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: ${{ inputs.publish_to == 'testpypi' && 'https://test.pypi.org/legacy/' || 'https://upload.pypi.org/legacy/' }}
