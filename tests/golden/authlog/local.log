@@ -19,3 +19,8 @@ Dec 25 10:01:01 web1 last message repeated 2 times
 not a syslog line
 Dec 32 10:00:00 web1 sshd[1]: bad date
 Dec 25 10:01:02 web1 sshd[310]: Invalid user ÿþ[31m from 203.0.113.9 port 1
+2026-12-25T10:00:00.123456+00:00 web1 login[812]: LOGIN ON tty1 BY alice
+2026-12-25T10:00:01.123456+00:00 web1 login[812]: ROOT LOGIN ON tty1
+2026-12-25T10:00:02.123456+00:00 web1 login[812]: ROOT LOGIN ON pts/0 FROM 203.0.113.9
+2026-12-25T10:00:03.123456+00:00 web1 login[812]: FAILED LOGIN 1 FROM tty1 FOR (unknown), User not known to the underlying authentication module
+2026-12-25T10:00:04.123456+00:00 web1 login[812]: TOO MANY LOGIN TRIES (3) FROM host.example FOR alice, Authentication failure

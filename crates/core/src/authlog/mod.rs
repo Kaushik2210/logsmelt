@@ -1,4 +1,5 @@
-//! sshd, PAM, sudo and su messages, whichever syslog header they came with.
+//! sshd, PAM, sudo, su and login messages, whichever syslog header they came with.
+mod login;
 mod pam;
 mod sshd;
 mod su;
@@ -14,6 +15,7 @@ use crate::time::EventTime;
 pub fn recognises(header: &Header<'_>) -> bool {
     matches!(header.program, Some("sshd" | "sshd-session" | "sshd-auth" | "sudo" | "su" | "runuser"))
         || pam::Prefix::take(header.message).is_some()
+        || (header.program == Some("login") && login::recognises(header.message))
 }
 
 pub fn parse<'a>(line: &'a Line<'a>, header: &Header<'a>, time: EventTime<'a>) -> Event<'a> {
@@ -37,6 +39,7 @@ pub fn parse<'a>(line: &'a Line<'a>, header: &Header<'a>, time: EventTime<'a>) -
             Some("sshd" | "sshd-session" | "sshd-auth") => sshd::parse(message, &mut event),
             Some("sudo") => sudo::parse(message, &mut event),
             Some("su" | "runuser") => su::parse(message, &mut event),
+            Some("login") => login::parse(message, &mut event),
             _ => false,
         };
     event

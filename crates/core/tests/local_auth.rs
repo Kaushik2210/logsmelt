@@ -168,3 +168,88 @@ fn su_from_util_linux() {
     let e = process("runuser[9]", "(to www-data) root on none");
     assert_eq!(e["service"]["name"], "runuser");
 }
+
+// util-linux login-utils/login.c, log_syslog() and loginpam_auth().
+
+#[test]
+fn login_on_a_terminal() {
+    let e = process("login[7]", "LOGIN ON tty1 BY alice");
+    assert_eq!((&e["class_uid"], &e["activity_id"], &e["status_id"]), (&json!(3002), &json!(1), &json!(1)));
+    assert_eq!(e["user"], json!({"name": "alice"}));
+    assert_eq!((&e["service"]["name"], &e["metadata"]["event_code"]), (&json!("login"), &json!("login_succeeded")));
+    assert_eq!(e["metadata"]["product"]["name"], "util-linux");
+    assert_eq!(e["unmapped"]["tty"], "tty1");
+    assert!(e.get("src_endpoint").is_none());
+
+    let e = process("login[7]", "LOGIN ON pts/0 BY alice FROM host.example");
+    assert_eq!((&e["user"]["name"], &e["src_endpoint"]["hostname"]), (&json!("alice"), &json!("host.example")));
+}
+
+#[test]
+fn root_login_is_known_by_its_uid() {
+    // The line is written for uid 0, whatever that account is called.
+    let e = process("login[7]", "ROOT LOGIN ON tty1");
+    assert_eq!((&e["class_uid"], &e["user"]), (&json!(3002), &json!({"uid": "0"})));
+    assert_eq!(e["unmapped"]["tty"], "tty1");
+    let e = process("login[7]", "ROOT LOGIN ON pts/0 FROM 203.0.113.9");
+    assert_eq!((&e["user"]["uid"], &e["src_endpoint"]["ip"]), (&json!("0"), &json!("203.0.113.9")));
+}
+
+#[test]
+fn failed_logins_keep_the_reason() {
+    for (message, attempts) in [
+        ("FAILED LOGIN 2 FROM 203.0.113.9 FOR alice, Authentication failure", Some("2")),
+        ("TOO MANY LOGIN TRIES (3) FROM 203.0.113.9 FOR alice, Authentication failure", Some("3")),
+        ("FAILED LOGIN SESSION FROM 203.0.113.9 FOR alice, Authentication failure", None),
+    ] {
+        let e = process("login[7]", message);
+        assert_eq!((&e["class_uid"], &e["status_id"]), (&json!(3002), &json!(2)), "{message}");
+        assert_eq!((&e["user"]["name"], &e["src_endpoint"]["ip"]), (&json!("alice"), &json!("203.0.113.9")));
+        assert_eq!(
+            (&e["status_detail"], &e["metadata"]["event_code"]),
+            (&json!("Authentication failure"), &json!("login_failed"))
+        );
+        assert_eq!(e["unmapped"].get("attempts").and_then(|v| v.as_str()), attempts, "{message}");
+    }
+}
+
+#[test]
+fn a_failed_login_does_not_say_whether_it_names_a_host_or_a_terminal() {
+    // login writes the terminal in the same place when there is no remote host.
+    let e = process(
+        "login[7]",
+        "FAILED LOGIN 1 FROM tty1 FOR (unknown), User not known to the underlying authentication module",
+    );
+    assert!(e.get("src_endpoint").is_none());
+    assert_eq!(e["unmapped"]["login_from"], "tty1");
+    assert_eq!((&e["user"]["name"], &e["unmapped"]["user_missing"]), (&json!("unknown"), &json!(true)));
+}
+
+#[test]
+fn a_name_typed_at_login_cannot_change_the_other_fields() {
+    let e = process(
+        "login[7]",
+        "FAILED LOGIN 1 FROM 203.0.113.9 FOR root FROM 198.51.100.1 FOR bob, ok, Authentication failure",
+    );
+    assert_eq!(e["src_endpoint"]["ip"], "203.0.113.9");
+    assert_eq!(e["user"]["name"], "root FROM 198.51.100.1 FOR bob, ok");
+}
+
+#[test]
+fn other_login_messages_stay_base_events() {
+    for message in [
+        // Written as well as the LOGIN line, so it would count the logon twice.
+        "DIALUP AT ttyS0 BY alice",
+        "LOGIN ON tty1",
+        "LOGIN ON tty1 BY alice smith",
+        "ROOT LOGIN ON ",
+        "ROOT LOGIN ON tty1 and more",
+        "FAILED LOGIN x FROM tty1 FOR alice, Authentication failure",
+        "FAILED LOGIN 1 FROM tty1 FOR alice",
+    ] {
+        let line = format!("2026-12-25T10:00:00+00:00 web1 login[7]: {message}");
+        assert_eq!(event_with(line.as_bytes(), &authlog())["class_uid"], 0, "{message}");
+    }
+    let line = "2026-12-25T10:00:00+00:00 web1 app: ROOT LOGIN ON tty1";
+    assert_eq!(event_with(line.as_bytes(), &authlog())["class_uid"], 0);
+}
