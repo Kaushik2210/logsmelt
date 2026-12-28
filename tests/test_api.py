@@ -112,7 +112,8 @@ def test_a_line_without_a_time_gets_the_reference_time(log):
     line = "<34>1 - web1 app - - - hello"
     before = datetime.now(UTC).timestamp() * 1000
     data = ls.parse(line).to_dict()
-    assert before - 1 <= data["time"] <= datetime.now(UTC).timestamp() * 1000
+    # Before Python 3.13, its clock on Windows can be 16 ms behind the one Rust uses.
+    assert before - 1 <= data["time"] <= datetime.now(UTC).timestamp() * 1000 + 20
     assert data["unmapped"]["time_inferred"] == ["time"]
     modified = datetime(2026, 3, 1, tzinfo=UTC)
     (data,) = all_dicts(log(line, modified=modified))
