@@ -25,7 +25,17 @@ classifiers = [
 logsmelt = "logsmelt.cli:main"
 
 [dependency-groups]
-dev = ["maturin>=1.17,<2", "pytest>=9", "hypothesis>=6.179", "polars>=2.2", "pyarrow>=27", "ruff", "mypy"]
+dev = [
+    "maturin>=1.17,<2",
+    "pytest>=9",
+    "hypothesis>=6.179",
+    "polars>=2.2",
+    "pyarrow>=27",
+    "ruff",
+    "mypy",
+    # Polars needs it to turn UTC times into Python objects, and Windows has none.
+    "tzdata; sys_platform == 'win32'",
+]
 
 [tool.maturin]
 manifest-path = "crates/python/Cargo.toml"

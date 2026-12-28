@@ -35,6 +35,8 @@ frames = [pl.DataFrame(batch.to_arrow()) for batch in ls.parse_file("auth.log")]
 pl.concat(frames).filter(pl.col("status") == "Failure").group_by("src_ip").len()
 ```
 
+On Windows, install `tzdata` as well if you turn Polars rows into Python objects, for example with `.rows()`. Polars needs it for the time zone; logsmelt does not.
+
 ## Formats
 
 | Format | Name | Status |
