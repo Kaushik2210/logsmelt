@@ -88,8 +88,13 @@ def test_limits_have_the_documented_defaults():
     limits = ls.Limits()
     assert limits.max_line_bytes == 64 * 1024
     assert limits.max_decompressed_bytes == 8 * 1024**3
-    assert limits.max_fields == 1024
-    assert repr(limits) == "Limits(max_line_bytes=65536, max_decompressed_bytes=8589934592, max_fields=1024)"
+    assert limits.max_record_bytes == 1024 * 1024
+    assert limits.max_fields == 10_000
+    assert limits.max_depth == 32
+    assert repr(limits) == (
+        "Limits(max_line_bytes=65536, max_record_bytes=1048576, max_decompressed_bytes=8589934592, "
+        "max_fields=10000, max_depth=32)"
+    )
 
 
 def test_field_limit_applies_to_lines_and_files(log):
@@ -240,6 +245,136 @@ def test_leef_in_every_output(log):
     assert (rows[0]["protocol_name"], rows[1]["actor_user_name"]) == ("tcp", "CORP\\bob")
 
 
+def trail(**changes):
+    record = {
+        "eventVersion": "1.11",
+        "userIdentity": {"type": "IAMUser", "arn": "arn:aws:iam::111122223333:user/alice", "userName": "alice"},
+        "eventTime": "2026-12-25T10:00:00Z",
+        "eventSource": "s3.amazonaws.com",
+        "eventName": "GetObject",
+        "awsRegion": "eu-west-1",
+        "sourceIPAddress": "203.0.113.9",
+        "userAgent": "aws-cli/2.30",
+        "requestParameters": {"key": "é", "n": [1, 2.5, -0.0, 10**25, True, None, {"deep": []}]},
+        "responseElements": None,
+        "requestID": "REQ1",
+        "eventID": "E1",
+        "eventType": "AwsApiCall",
+        "recipientAccountId": "111122223333",
+        "eventCategory": "Data",
+        "additionalEventData": {"bytes": 7},
+    }
+    return {name: value for name, value in {**record, **changes}.items() if value is not ...}
+
+
+@pytest.mark.parametrize("indent", [None, 4])
+@pytest.mark.parametrize("pack", [bytes, gzip.compress])
+def test_a_cloudtrail_file_in_every_output(log, indent, pack):
+    role = {
+        "type": "AssumedRole",
+        "arn": "arn:aws:sts::111122223333:assumed-role/Admin/x",
+        "accountId": "111122223333",
+        "accessKeyId": "ASIAEXAMPLE",
+        "sessionContext": {
+            "sessionIssuer": {"type": "Role", "arn": "arn:aws:iam::111122223333:role/Admin", "userName": "Admin"},
+            "attributes": {"creationDate": "2026-12-25T09:00:00Z", "mfaAuthenticated": "false"},
+        },
+    }
+    login = {"eventSource": "signin.amazonaws.com", "eventName": "ConsoleLogin", "requestParameters": None}
+    records = [
+        trail(),
+        trail(userIdentity=role, sourceIPAddress="ecs.amazonaws.com", errorCode="AccessDenied"),
+        trail(eventVersion="2.0"),
+        trail(**login, responseElements={"ConsoleLogin": "Success"}, additionalEventData={"MFAUsed": "Yes"}),
+        trail(
+            eventSource="iam.amazonaws.com",
+            eventName="AddUserToGroup",
+            requestParameters={"groupName": "admins", "userName": "bob"},
+        ),
+    ]
+    text = json.dumps({"Records": records}, indent=indent)
+    (batch,) = ls.parse_file(log(pack(text.encode()), name="trail.json"))
+    assert batch.format == "cloudtrail"
+    assert [(e.line_number, e.reason) for e in batch.errors] == [(3, "unsupported_version")]
+    assert json.loads(batch.errors[0].raw) == records[2]
+    events = batch.to_dicts()
+    assert [json.loads(line) for line in batch.to_jsonl().splitlines()] == events
+    assert [event["class_uid"] for event in events] == [6003, 6003, 3002, 3006]
+    assert events[0]["api"]["request"]["data"] == records[0]["requestParameters"]
+    assert json.loads(events[0]["raw_data"]) == records[0]
+
+    def get(event, *path):
+        for name in path:
+            event = event.get(name, {})
+        return event if event != {} else None
+
+    columns = {
+        "event_uid": ("metadata", "uid"),
+        "product_vendor_name": ("metadata", "product", "vendor_name"),
+        "status_code": ("status_code",),
+        "user_name": ("user", "name"),
+        "group_name": ("group", "name"),
+        "is_mfa": ("is_mfa",),
+        "user_agent": ("http_request", "user_agent"),
+        "src_ip": ("src_endpoint", "ip"),
+        "src_domain": ("src_endpoint", "domain"),
+        "actor_user_name": ("actor", "user", "name"),
+        "actor_user_uid": ("actor", "user", "uid"),
+        "actor_user_type": ("actor", "user", "type"),
+        "actor_user_account_uid": ("actor", "user", "account", "uid"),
+        "actor_session_credential_uid": ("actor", "session", "credential_uid"),
+        "actor_session_issuer": ("actor", "session", "issuer"),
+        "actor_session_is_mfa": ("actor", "session", "is_mfa"),
+        "actor_application_name": ("actor", "application", "name"),
+        "api_operation": ("api", "operation"),
+        "api_service_name": ("api", "service", "name"),
+        "api_request_uid": ("api", "request", "uid"),
+        "cloud_provider": ("cloud", "provider"),
+        "cloud_region": ("cloud", "region"),
+        "cloud_account_uid": ("cloud", "account", "uid"),
+    }
+    rows = pl.DataFrame(batch.to_arrow()).rows(named=True)
+    for row, event in zip(rows, events, strict=True):
+        assert {name: row[name] for name in columns} == {name: get(event, *path) for name, path in columns.items()}
+        for column, part in (("api_request_data", "request"), ("api_response_data", "response")):
+            assert (row[column] and json.loads(row[column])) == get(event, "api", part, "data")
+    assert [row["line_number"] for row in rows] == [1, 2, 4, 5]
+    assert [row["is_mfa"] for row in rows] == [None, None, True, None]
+
+
+def test_cloudtrail_as_json_lines_and_alone(log):
+    lines = [json.dumps(trail()), json.dumps(trail(eventID="E2")), '{"eventVersion": "1.11"', json.dumps({"a": 1})]
+    (batch,) = ls.parse_file(log("\n".join(lines)))
+    # Half of them are records, which is not a majority.
+    assert batch.format == "unknown"
+    (batch,) = ls.parse_file(log("\n".join([*lines, lines[0]])))
+    assert batch.format == "cloudtrail"
+    assert [(e.line_number, e.reason) for e in batch.errors] == [(3, "malformed_json"), (4, "missing_fields")]
+    pretty = ls.parse(json.dumps(trail(), indent=2))
+    assert (pretty.ok, pretty.format) == (True, "cloudtrail")
+
+
+def test_json_limits_apply_to_lines_and_files(log):
+    nested = trail(requestParameters={"a": {"b": {"c": 1}}})
+    whole = json.dumps({"Records": [trail(), nested]})
+    for limits, reason in (
+        (ls.Limits(max_depth=3), "too_deep"),
+        (ls.Limits(max_fields=22), "too_many_fields"),
+        (ls.Limits(max_record_bytes=len(json.dumps(nested))), "line_too_long"),
+    ):
+        batches = list(ls.parse_file(log(whole), limits=limits))
+        assert {error.reason for batch in batches for error in batch.errors} == {reason}
+    assert ls.parse(json.dumps(nested), limits=ls.Limits(max_record_bytes=50)).error.reason == "line_too_long"
+    assert ls.parse(json.dumps(nested), limits=ls.Limits(max_line_bytes=50)).ok
+
+
+def test_a_cut_cloudtrail_file_is_reported(log):
+    text = json.dumps({"Records": [trail(), trail()]})
+    (batch,) = ls.parse_file(log(text[:-30]))
+    assert len(batch.to_dicts()) == 1
+    assert [(e.line_number, e.reason) for e in batch.errors] == [(2, "cut_short")]
+
+
 def test_cef_and_leef_inside_a_syslog_file(log):
     syslog = "<13>Dec 25 10:00:00 web1 app: hello\n"
     (batch,) = ls.parse_file(
@@ -341,5 +476,5 @@ def test_an_empty_file_has_no_batches(log):
 
 def test_versions():
     assert ls.OCSF_VERSION == "1.10.0"
-    assert ls.FORMATS == ("authlog", "syslog3164", "syslog5424", "combined", "cef", "leef")
+    assert ls.FORMATS == ("authlog", "syslog3164", "syslog5424", "combined", "cef", "leef", "cloudtrail")
     assert ls.__version__

@@ -24,6 +24,8 @@ HEADERS = [
     "<134>Dec 25 10:00:00 fw1 CEF:0|a|",
     "LEEF:1.0|a|b|1|id|",
     "<134>Dec 25 10:00:00 fw1 LEEF:2.0|a|b|1|id|^|",
+    '{"eventVersion":"1.11","eventTime":"2026-12-25T10:00:00Z",',
+    '{"eventVersion":"1.11","eventTime":"2026-12-25T10:00:00Z","awsRegion":"r","eventSource":"s","eventName":"',
     "",
 ]
 PROGRAMS = [
@@ -49,6 +51,8 @@ PIECES = [
     "\\=", "\\n",
     "\tsrc=", "\tdst=", "\tdstPort=", "^usrName=", "\tdevTime=", "\tdevTimeFormat=", "MMM dd yyyy HH:mm:ss",
     "yyMMdd", "z", "#011", "x5E|", "LEEF:1.0|",
+    "{", "}", "[", ",", ":", '":"', '","', '"userIdentity":{', '"type":"Root"', '"sourceIPAddress":"', "null", "1e5",
+    "\\ud83d", "\\u0000", '"Records":[', '"requestParameters":{',
 ]  # fmt: skip
 messages = st.lists(st.sampled_from(PIECES) | st.text(max_size=8), max_size=12).map("".join)
 log_text = st.builds(lambda h, p, m: h + p + m, st.sampled_from(HEADERS), st.sampled_from(PROGRAMS), messages)
@@ -235,3 +239,69 @@ def test_no_leef_value_moves_into_another_attribute(delimiter, product, custom, 
     assert event.get("actor", {}).get("user", {}).get("name") == (user or None)
     assert event["unmapped"].get("attributes", {}) == custom | ({} if user else {"usrName": ""})
     assert set(event["unmapped"].get("parse_warnings", [])) <= {"control_characters"}
+
+
+# RFC 8259 leaves lone surrogates and duplicate names to chance, so neither is in here.
+json_text = st.text(st.characters(exclude_categories=["Cs"]), max_size=8) | tricky
+json_values = st.recursive(
+    st.none() | st.booleans() | st.integers() | st.floats(allow_nan=False, allow_infinity=False) | json_text,
+    lambda inner: st.lists(inner, max_size=4) | st.dictionaries(json_text, inner, max_size=4),
+    max_leaves=12,
+)
+layouts = st.fixed_dictionaries({"ensure_ascii": st.booleans(), "indent": st.sampled_from([None, 0, 3])})
+
+
+def cloudtrail_record(**changes):
+    return {
+        "eventVersion": "1.11",
+        "eventTime": "2026-12-25T10:00:00Z",
+        "awsRegion": "eu-west-1",
+        "eventSource": "s3.amazonaws.com",
+        "eventName": "PutObject",
+        "sourceIPAddress": "203.0.113.9",
+        "requestID": "REQ1",
+        **changes,
+    }
+
+
+@given(st.dictionaries(json_text, json_values, max_size=5), json_values, layouts)
+def test_json_values_survive_unchanged(parameters, extra, layout):
+    text = json.dumps(cloudtrail_record(requestParameters=parameters, zzz=extra), **layout)
+    event = ls.parse(text)
+    data = event.to_dict()
+    # As text, because 1 == 1.0 == True in Python.
+    assert json.dumps(data["api"]["request"]["data"]) == json.dumps(parameters)
+    assert json.dumps(data["unmapped"]["record"]["zzz"]) == json.dumps(extra)
+    assert json.dumps(json.loads(event.to_json())) == json.dumps(data)
+
+
+@given(tricky, tricky, tricky, st.booleans())
+def test_no_cloudtrail_value_moves_into_another_field(name, agent, key, ascii_only):
+    identity = {"type": "IAMUser", "accountId": "111122223333", "userName": name}
+    record = cloudtrail_record(userIdentity=identity, userAgent=agent, requestParameters={"key": key})
+    event = ls.parse(json.dumps(record, ensure_ascii=ascii_only)).to_dict()
+    user = {"type_id": 99, "type": "IAMUser", "account": {"uid": "111122223333"}}
+    assert event["actor"] == {"user": {"name": name, **user} if name else user}
+    assert event["src_endpoint"] == {"ip": "203.0.113.9"}
+    assert event.get("http_request", {}).get("user_agent") == (agent or None)
+    assert event["api"]["request"] == {"uid": "REQ1", "data": {"key": key}}
+    left = ({} if name else {"userIdentity": {"userName": ""}}) | ({} if agent else {"userAgent": ""})
+    assert event["unmapped"].get("record", {}) == left
+
+
+@settings(max_examples=60, deadline=None)
+@given(st.lists(json_values, max_size=8), layouts, st.booleans(), st.integers(1, 3))
+def test_a_file_of_records_gives_what_single_records_give(extras, layout, compressed, copies):
+    records = [cloudtrail_record(zzz=extra) for extra in extras]
+    data = (json.dumps({"Records": records}, **layout) * copies).encode()
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "x"
+        path.write_bytes(gzip.compress(data) if compressed else data)
+        batches = list(ls.parse_file(path))
+    events = [event for batch in batches for event in batch.to_dicts()]
+    assert [error for batch in batches for error in batch.errors] == []
+    for event, record in zip(events, records * copies, strict=True):
+        assert json.dumps(json.loads(event.pop("raw_data"))) == json.dumps(record)
+        single = ls.parse(json.dumps(record)).to_dict()
+        del single["raw_data"]
+        assert json.dumps(event) == json.dumps(single)
